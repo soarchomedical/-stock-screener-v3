@@ -74,6 +74,67 @@ def trading_minutes(dt: datetime) -> int:
     return 240
 
 
+def plausible_exchange_clock(value: datetime) -> bool:
+    """Only a plausible weekday exchange update can anchor intraday analysis.
+
+    This deliberately does not claim to determine exchange holidays; those are
+    checked separately against a fetched valid trading-day history where possible.
+    """
+    if not isinstance(value, datetime):
+        return False
+    current = now_cn()
+    if value.tzinfo is not None:
+        value = value.astimezone(TZ).replace(tzinfo=None)
+    if value.weekday() >= 5 or value.date() > current.date() or value.date() < (current.date() - timedelta(days=10)):
+        return False
+    if not time(9, 15) <= value.time() <= time(16, 0):
+        return False
+    return value.replace(tzinfo=TZ) <= current + timedelta(minutes=3)
+
+
+def resolve_session_time(metadata: dict, observed_at: datetime,
+                         selected: pd.DataFrame, tencent_quotes: dict) -> tuple[datetime, bool, str, list[str]]:
+    """Choose the trading session from cross-checked provider data, never a guessed date.
+
+    A source-provided date must be a plausible exchange update. Otherwise, at
+    least two selected stocks must agree with an independently timestamped
+    Tencent price (within 1.2%). The resulting session may be historical, but
+    cannot be labelled live merely because it was fetched now.
+    """
+    notes: list[str] = []
+    observed = observed_at if observed_at.tzinfo else observed_at.replace(tzinfo=TZ)
+    main_time = metadata.get('quote_at')
+    if metadata.get('quote_timestamp_verified') and plausible_exchange_clock(main_time):
+        q = main_time if main_time.tzinfo else main_time.replace(tzinfo=TZ)
+        return q, True, '主行情源有效交易时间', notes
+    if metadata.get('quote_timestamp_verified'):
+        notes.append('主行情源时间不属于可确认交易时段，已拒绝用它判定尾盘行情')
+    matches: list[datetime] = []
+    for _, row in selected.iterrows():
+        code = str(row.get('代码', '')).zfill(6)
+        record = tencent_quotes.get(code)
+        if not record:
+            continue
+        qt = record.get('报价时间')
+        px = pd.to_numeric(row.get('最新价'), errors='coerce')
+        ref_px = pd.to_numeric(record.get('最新价'), errors='coerce')
+        if not plausible_exchange_clock(qt) or not pd.notna(px) or not pd.notna(ref_px) or px <= 0:
+            continue
+        if abs(float(ref_px) / float(px) - 1) > .012:
+            continue
+        matches.append(qt if qt.tzinfo else qt.replace(tzinfo=TZ))
+    if len(matches) >= 2:
+        dates = pd.Series([d.date() for d in matches]).value_counts()
+        best_date = dates.index[0]
+        if int(dates.iloc[0]) >= max(2, int(.7 * len(matches) + .999)):
+            valid = [d for d in matches if d.date() == best_date]
+            qt = max(valid)
+            notes.append(f'采用腾讯独立报价校验的交易时间：{qt:%Y-%m-%d %H:%M:%S}；{len(valid)}只股票价格吻合')
+            return qt, True, '腾讯报价时间+股票价格校验', notes
+    notes.append('未取得可信的交易日时间，只能显示部分指标，不能认定为今日实时尾盘')
+    return observed, False, '时间未知（仅观察）', notes
+
+
 def _parse_quote_times(values: pd.Series) -> tuple[datetime | None, bool]:
     """Accept dates actually carried by the provider, not fetch completion times."""
     parsed = []
@@ -96,7 +157,7 @@ def _parse_quote_times(values: pd.Series) -> tuple[datetime | None, bool]:
             obj = dt.to_pydatetime()
             if obj.tzinfo is not None:
                 obj = obj.astimezone(TZ).replace(tzinfo=None)
-            if date(2020,1,1) <= obj.date() <= (now_cn() + timedelta(days=1)).date():
+            if plausible_exchange_clock(obj):
                 parsed.append(obj)
         except (ValueError, TypeError, OverflowError):
             continue
@@ -231,6 +292,26 @@ def daily_hist(symbol: str) -> pd.DataFrame:
             return d
         except Exception as exc:
             errors.append(f"新浪日K:{type(exc).__name__}")
+    tx = getattr(ak, 'stock_zh_a_hist_tx', None)
+    if callable(tx):
+        try:
+            try:
+                d = tx(symbol=exchange_symbol(symbol), period='daily', start_date=start, end_date=end, adjust='')
+            except TypeError:
+                d = tx(symbol=exchange_symbol(symbol), start_date=start, end_date=end, adjust='')
+            if not isinstance(d, pd.DataFrame) or d.empty:
+                raise RuntimeError('腾讯日K返回空表')
+            d = d.rename(columns={'date':'日期','day':'日期','close':'收盘',
+                                  'open':'开盘','high':'最高','low':'最低','volume':'成交量'})
+            if '日期' not in d.columns or '收盘' not in d.columns:
+                raise RuntimeError('腾讯日K缺少日期或收盘价')
+            d.attrs['行情来源'] = '腾讯财经'
+            d.attrs['成交量单位'] = '股'
+            return d
+        except Exception as exc:
+            errors.append('腾讯日K:' + type(exc).__name__ + ' ' + str(exc)[:65])
+    else:
+        errors.append('腾讯日K: 当前AKShare未提供stock_zh_a_hist_tx')
     raise RuntimeError("日K历史源不可用：" + " | ".join(errors))
 
 
@@ -260,7 +341,7 @@ def minute_hist(symbol: str, session_date: date | None = None) -> pd.DataFrame:
         errors.append("东财分钟线：限流冷却")
 
     exchange = "sh" if symbol.startswith(("6", "9")) else "bj" if symbol.startswith(("4", "8", "9")) else "sz"
-    for name in ("stock_zh_a_hist_min_sina", "stock_zh_a_minute"):
+    for name in ("stock_zh_a_hist_min_sina",):
         f = getattr(ak, name, None)
         if not callable(f):
             continue

@@ -8,7 +8,7 @@ import streamlit as st
 from screener import RULES, MODEL_LABELS, normalize_spot, shortlist, analyze, rank, export_table
 from data_provider import (now_cn, spot_snapshot, daily_hist, minute_hist,
                            industry_mapping, snapshot_metadata, supplement_candidate,
-                           tencent_candidate_quotes, merge_tencent_candidate)
+                           tencent_candidate_quotes, merge_tencent_candidate, resolve_session_time)
 
 st.set_page_config(page_title="尾盘选股 V3.0 · 双模型", page_icon="📈", layout="wide", initial_sidebar_state="collapsed")
 st.markdown("""
@@ -22,7 +22,7 @@ h1 {font-size:1.8rem !important} h2 {font-size:1.2rem !important}
 """, unsafe_allow_html=True)
 
 st.title("📈 尾盘选股 V3.0 · 双模型")
-st.caption("手机版 1.4 · 三行情源故障切换 · A/B独立评分 · 相同数据来源 · 不接证券账户、不自动交易")
+st.caption("手机版 1.5 · 交易日校验及补全增强 · A/B独立评分 · 相同数据来源 · 不接证券账户、不自动交易")
 
 mode_label = st.radio("筛选模式", ["双模型对比", "A｜杨永兴公开规则参考版", "B｜V3.0优化版"],
                       horizontal=True, label_visibility="collapsed")
@@ -72,14 +72,6 @@ if start:
         status.info("1/3 查询A股市场快照…")
         raw, snapshot_at = spot_snapshot()
         meta = snapshot_metadata()
-        quote_at = meta.get('quote_at') if meta.get('quote_timestamp_verified') else None
-        if isinstance(quote_at, datetime):
-            # Quote-derived timestamp is the analysis session, even on weekends.
-            scan_asof = quote_at.replace(tzinfo=now_cn().tzinfo)
-            if scan_asof.time() < time(9, 30) and scan_asof.date() < snapshot_at.date():
-                scan_asof = scan_asof.replace(hour=15, minute=0, second=0)
-        else:
-            scan_asof = snapshot_at
         universe = normalize_spot(raw, include_bse=include_bse)
         meta['field_availability'] = {
             k: int(pd.to_numeric(universe[k], errors='coerce').notna().sum())
@@ -90,12 +82,19 @@ if start:
         # One batched request can fill turnover, volume ratio and float cap
         # for a shortlisted set, without scanning every stock individually.
         tencent_quotes, tencent_errors = tencent_candidate_quotes(sample['代码'].astype(str).tolist())
+        scan_asof, session_verified, session_origin, date_notes = resolve_session_time(
+            meta, snapshot_at, sample, tencent_quotes)
+        meta['session_verified'] = session_verified
+        meta['session_origin'] = session_origin
+        meta['session_notes'] = date_notes
 
         errors: list[str] = list(tencent_errors)
+        if not session_verified:
+            errors.append('交易日期未核实：已暂停本轮日K、分钟线和板块的时点评分，避免把休市快照错标为尾盘')
         items = []
         if not sample.empty:
             status.info("2/3 获取强势行业成分股…")
-            board_map, board_errors = (industry_mapping(board_count) if board_count else ({}, ["未启用行业映射"]))
+            board_map, board_errors = (industry_mapping(board_count) if session_verified and board_count else ({}, ["交易日期未核实或未启用行业映射"]))
             errors.extend(board_errors)
             progress.progress(30)
             for i, (_, row) in enumerate(sample.iterrows(), 1):
@@ -103,18 +102,20 @@ if start:
                 status.info(f"3/3 日K与分钟线核验：{i}/{len(sample)}  {row['名称']} ({code})")
                 hist = mins = None
                 try:
-                    hist = daily_hist(code)
+                    if session_verified:
+                        hist = daily_hist(code)
                 except Exception as e:
                     errors.append(f"{code} 日K失败：{type(e).__name__}：{str(e)[:80]}")
                 try:
-                    mins = minute_hist(code, session_date=scan_asof.date())
+                    if session_verified:
+                        mins = minute_hist(code, session_date=scan_asof.date())
                 except Exception as e:
                     errors.append(f"{code} 分时失败：{type(e).__name__}：{str(e)[:80]}")
                 row, tencent_notes = merge_tencent_candidate(
                     row, tencent_quotes.get(code), scan_asof,
-                    verified_date=bool(meta.get('quote_timestamp_verified')))
+                    verified_date=session_verified)
                 row, notes = supplement_candidate(row, hist, scan_asof,
-                                trusted_quote_date=bool(meta.get('quote_timestamp_verified')))
+                                trusted_quote_date=session_verified)
                 row['补算说明'] = tencent_notes + notes
                 board, pct = board_map.get(code, (None, None))
                 item = analyze(row, hist, mins, board, pct, scan_asof)
@@ -152,12 +153,14 @@ cols[2].metric("快照获取完成", stamp.strftime("%H:%M:%S"))
 meta = report.get('meta', {})
 quote_at = meta.get('quote_at')
 st.caption(f"请求完成时间：{stamp:%Y-%m-%d %H:%M:%S}（北京时间）；主来源：{meta.get('source','未知')}。")
-if meta.get('quote_timestamp_verified') and isinstance(quote_at, datetime):
-    st.info(f"来源自带行情时间：{quote_at:%Y-%m-%d %H:%M:%S}（源字段解析值）。研究基于该交易日，而非本次请求日。")
-    if quote_at.date() != stamp.date():
+if meta.get('session_verified') and isinstance(report.get('quote_asof'), datetime):
+    st.info(f"已核对研究行情日：{report['quote_asof']:%Y-%m-%d %H:%M:%S}（{meta.get('session_origin','来源待核')}）。不是采集请求时间。")
+    if report['quote_asof'].date() != stamp.date():
         st.warning('这是上一交易日的历史行情快照，不能作为当前交易日尾盘买入信号。')
 else:
-    st.warning('行情源未提供可确认的有效报价时间：不能证明它是今日的实时行情，尾盘买入判断仅作观察。')
+    st.warning('没有取得可交叉核实的交易日行情时间：当前仅用于观察，不作为实时尾盘判断。')
+for note in meta.get('session_notes', []):
+    st.caption('日期核验：' + note)
 fields = meta.get('field_availability',{})
 if fields:
     st.caption('基础字段实际覆盖：' + '、'.join(f'{k} {v}/{report["total"]}只' for k,v in fields.items()))
