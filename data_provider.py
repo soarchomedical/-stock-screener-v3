@@ -1,4 +1,4 @@
-"""AKShare data access: Eastmoney first, Sina fallback for A-share snapshots.
+"""AKShare data access v1.3: Eastmoney first, current Sina fallback for A-share snapshots.
 
 The Sina fallback is intentionally *partial*: unknown turnover / volume-ratio /
 free-float market cap remain NaN and must never be called passing metrics.
@@ -92,7 +92,7 @@ def spot_snapshot() -> tuple[pd.DataFrame, datetime]:
     errors = []
     for function_name, source in (
         ("stock_zh_a_spot_em", "东方财富"),
-        ("stock_zh_a_spot", "新浪财经（备用，部分指标缺失）"),
+        ("stock_zh_a_spot_sina", "新浪财经（备用，部分指标缺失）"),
     ):
         if function_name.endswith("_em") and _em_blocked():
             errors.append("东方财富: 当前IP处于限流冷却期，跳过重复请求")
@@ -135,7 +135,7 @@ def daily_hist(symbol: str) -> pd.DataFrame:
         errors.append("东方财富: 限流冷却期已跳过")
     # Sina's data are in English in some AKShare releases.
     exchange = "sh" if symbol.startswith(("6", "9")) else "bj" if symbol.startswith(("4", "8")) else "sz"
-    for fn_name in ("stock_zh_a_daily",):
+    for fn_name in ("stock_zh_a_hist_sina", "stock_zh_a_daily_sina", "stock_zh_a_daily"):
         fn = getattr(ak, fn_name, None)
         if not callable(fn):
             continue
@@ -155,20 +155,55 @@ def daily_hist(symbol: str) -> pd.DataFrame:
 
 
 def minute_hist(symbol: str) -> pd.DataFrame:
-    """For 1m OHLCV keep original Eastmoney source; unknown if blocked."""
-    if _em_blocked():
-        raise RuntimeError("东方财富处于限流冷却期，1分钟数据待核实")
-    f = _resolve(_ak(), "stock_zh_a_hist_min_em")
+    """Try Eastmoney, then Sina 1-minute bars with verified column/unit mapping.
+
+    Sina's volume is shares, converted to 100-share lots for the screener's
+    VWAP calculation. Minute history is never fabricated for closed markets.
+    """
+    ak = _ak()
+    errors: list[str] = []
     today = now_cn().strftime("%Y-%m-%d")
-    try:
-        d = f(symbol=symbol, start_date=f"{today} 09:30:00",
-              end_date=f"{today} 15:01:00", period="1", adjust="")
-    except Exception as exc:
-        _record_em_failure(exc)
-        raise
-    if not isinstance(d, pd.DataFrame):
-        raise RuntimeError("1分钟行情格式错误")
-    return d
+    if not _em_blocked():
+        try:
+            f = _resolve(ak, "stock_zh_a_hist_min_em")
+            d = f(symbol=symbol, start_date=f"{today} 09:30:00",
+                  end_date=f"{today} 15:01:00", period="1", adjust="")
+            if not isinstance(d, pd.DataFrame) or d.empty:
+                raise RuntimeError("东方财富分钟行情为空")
+            return d
+        except Exception as exc:
+            _record_em_failure(exc)
+            errors.append("东财分钟线：" + type(exc).__name__)
+    else:
+        errors.append("东财分钟线：限流冷却")
+
+    exchange = "sh" if symbol.startswith(("6", "9")) else "bj" if symbol.startswith(("4", "8", "9")) else "sz"
+    for name in ("stock_zh_a_hist_min_sina", "stock_zh_a_minute"):
+        f = getattr(ak, name, None)
+        if not callable(f):
+            continue
+        try:
+            d = f(symbol=exchange + symbol, period="1", adjust="")
+            if not isinstance(d, pd.DataFrame) or d.empty:
+                raise RuntimeError("新浪1分钟行情为空")
+            d = d.rename(columns={"day":"时间", "open":"开盘", "high":"最高", 
+                                  "low":"最低", "close":"收盘", 
+                                  "volume":"成交量", "amount":"成交额"})
+            if any(field not in d.columns for field in ("时间", "收盘", "成交量", "成交额")):
+                raise RuntimeError("新浪分钟线缺少时间/价格/成交量/成交额")
+            d["时间"] = pd.to_datetime(d["时间"], errors="coerce")
+            d = d[d["时间"].dt.strftime("%Y-%m-%d") == today].copy()
+            if d.empty:
+                raise RuntimeError("新浪最新分钟线并非今天的数据")
+            # Sina volume is in shares; normalize to lots (100 shares) as
+            # required by the existing screener _minute_checks VWAP formula.
+            d["成交量"] = pd.to_numeric(d["成交量"], errors="coerce") / 100.0
+            d["成交额"] = pd.to_numeric(d["成交额"], errors="coerce")
+            d["收盘"] = pd.to_numeric(d["收盘"], errors="coerce")
+            return d
+        except Exception as exc:
+            errors.append("新浪分钟线：" + type(exc).__name__ + " " + str(exc)[:80])
+    raise RuntimeError("1分钟行情源不可用：" + " | ".join(errors))
 
 
 def industry_mapping(limit: int = 4, report: Callable[[str], None] | None = None) -> tuple[dict[str, tuple[str, float]], list[str]]:
