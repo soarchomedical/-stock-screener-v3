@@ -1,17 +1,19 @@
-"""AKShare data access v1.3: Eastmoney first, current Sina fallback for A-share snapshots.
+"""AKShare data access V1.4: Eastmoney / Tencent / Sina with honest quote provenance.
 
 The Sina fallback is intentionally *partial*: unknown turnover / volume-ratio /
 free-float market cap remain NaN and must never be called passing metrics.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date, time
 from zoneinfo import ZoneInfo
 from typing import Callable
 import math
+import re
 import pandas as pd
 
 TZ = ZoneInfo("Asia/Shanghai")
+_LAST_SNAPSHOT_META: dict = {}
 # Avoid hammering Eastmoney after its server explicitly rate-limits this IP.
 _EM_BLOCKED_UNTIL: datetime | None = None
 
@@ -52,66 +54,140 @@ _REQUIRED_COLUMNS = (
 )
 
 
+def exchange_symbol(code: str) -> str:
+    code = str(code).zfill(6)
+    return ("bj" if code.startswith(("4", "8", "92")) else
+            "sh" if code.startswith("6") else "sz") + code
+
+
+def trading_minutes(dt: datetime) -> int:
+    """Completed minute slots in a standard full A-share trading day (max 240)."""
+    t = dt.time()
+    if t < time(9, 30):
+        return 0
+    if t < time(11, 30):
+        return max(0, min(120, t.hour * 60 + t.minute - 570))
+    if t < time(13):
+        return 120
+    if t < time(15):
+        return 120 + min(120, t.hour * 60 + t.minute - 780)
+    return 240
+
+
+def _parse_quote_times(values: pd.Series) -> tuple[datetime | None, bool]:
+    """Accept dates actually carried by the provider, not fetch completion times."""
+    parsed = []
+    for v in values.dropna().head(100):
+        try:
+            if isinstance(v, (int, float)) or (isinstance(v, str) and v.strip().isdigit()):
+                raw_num = str(v).strip().split('.')[0]
+                if len(raw_num) == 14 and raw_num.startswith(('202','203')):
+                    dt = pd.Timestamp(datetime.strptime(raw_num, '%Y%m%d%H%M%S'))
+                elif len(raw_num) == 8 and raw_num.startswith(('202','203')):
+                    dt = pd.Timestamp(datetime.strptime(raw_num, '%Y%m%d'))
+                else:
+                    n = float(v)
+                    unit = 'ms' if n > 1e11 else 's' if n > 1e9 else None
+                    dt = pd.to_datetime(n, unit=unit, errors='coerce', utc=True).tz_convert(TZ) if unit else pd.NaT
+            else:
+                dt = pd.to_datetime(v, errors='coerce')
+            if pd.isna(dt):
+                continue
+            obj = dt.to_pydatetime()
+            if obj.tzinfo is not None:
+                obj = obj.astimezone(TZ).replace(tzinfo=None)
+            if date(2020,1,1) <= obj.date() <= (now_cn() + timedelta(days=1)).date():
+                parsed.append(obj)
+        except (ValueError, TypeError, OverflowError):
+            continue
+    if not parsed:
+        return None, False
+    # Reject a mixed-date feed, which is unsafe to call a single snapshot.
+    dates = pd.Series([d.date() for d in parsed]).value_counts()
+    if dates.iloc[0] / len(parsed) < .90:
+        return None, False
+    return max(d for d in parsed if d.date() == dates.index[0]), True
+
+
+def snapshot_metadata() -> dict:
+    return dict(_LAST_SNAPSHOT_META)
+
+
 def _normalize_source_columns(raw: pd.DataFrame, source: str) -> pd.DataFrame:
     if not isinstance(raw, pd.DataFrame) or raw.empty:
         raise RuntimeError(f"{source}返回空行情")
     df = raw.copy()
+    # Tencent's ranking API may change column names/units. Never guess whether
+    # an ambiguous amount or market-cap value denotes yuan, 10k yuan or 100m yuan.
     rename = {
         "code": "代码", "symbol": "代码", "name": "名称", "trade": "最新价",
-        "changepercent": "涨跌幅", "amount": "成交额", "turnoverratio": "换手率",
-        "nmc": "流通市值", "high": "最高", "low": "最低", "open": "今开",
-        "latest": "最新价", "price": "最新价", "现价": "最新价",
-        "成交金额": "成交额", "流通市值(元)": "流通市值",
+        "changepercent": "涨跌幅", "turnoverratio": "换手率", "nmc": "流通市值",
+        "high": "最高", "low": "最低", "open": "今开", "latest": "最新价",
+        "price": "最新价", "现价": "最新价", "成交金额": "成交额",
+        "流通市值(元)": "流通市值", "change_pct": "涨跌幅",
+        "volume_ratio": "量比", "turnover_rate": "换手率",
     }
-    # Do not overwrite known Chinese column names if alternate names coexist.
+    if source.startswith('新浪'):
+        rename['amount'] = '成交额'  # AKShare Sina: amount in CNY
+    if source.startswith('东方'):
+        rename['amount'] = '成交额'
     for old, new in rename.items():
         if old in df.columns and new not in df.columns:
             df.rename(columns={old: new}, inplace=True)
-    for field in _REQUIRED_COLUMNS:
+    for field in _REQUIRED_COLUMNS + ("昨收", "成交量", "时间戳"):
         if field not in df.columns:
             df[field] = math.nan
     if df["代码"].isna().all() or df["最新价"].isna().all():
-        raise RuntimeError(f"{source}没有代码或价格字段，无法安全使用")
+        raise RuntimeError(f"{source}没有代码或价格字段")
     for col in ("最新价", "涨跌幅", "成交额"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
     if df["最新价"].gt(0).sum() == 0 or df["成交额"].gt(0).sum() == 0:
-        raise RuntimeError(f"{source}没有有效成交报价")
+        raise RuntimeError(f"{source}缺少单位已确认的有效成交额/价格")
     if df["涨跌幅"].notna().sum() == 0:
         raise RuntimeError(f"{source}涨跌幅全部缺失")
-    df["行情来源"] = source
+    df['行情来源'] = source
+    # Sina daily quote volume is in shares; mark unit explicitly.
+    df['成交量单位'] = '股' if source.startswith('新浪') else '手' if source.startswith('东方') else '未知'
     return df
 
 
 def spot_snapshot() -> tuple[pd.DataFrame, datetime]:
-    """Fetch a new live-request snapshot, never fabricate a fallback quote.
-
-    Eastmoney has more fields but its push2 backend may rate-limit cloud IPs.
-    The Sina fallback lacks some screening metrics; leave those missing.
-    """
+    """Try verified quote formats in order, without synthetic scores or prices."""
+    global _LAST_SNAPSHOT_META
     ak = _ak()
     errors = []
     for function_name, source in (
-        ("stock_zh_a_spot_em", "东方财富"),
-        ("stock_zh_a_spot_sina", "新浪财经（备用，部分指标缺失）"),
+        ('stock_zh_a_spot_em', '东方财富'),
+        ('stock_zh_a_spot_sina', '新浪财经（备用，部分指标缺失）'),
+        ('stock_zh_a_spot_tx', '腾讯财经（最后备选，格式需核实）'),
     ):
-        if function_name.endswith("_em") and _em_blocked():
-            errors.append("东方财富: 当前IP处于限流冷却期，跳过重复请求")
+        if function_name.endswith('_em') and _em_blocked():
+            errors.append('东方财富: IP限流冷却期')
             continue
         f = getattr(ak, function_name, None)
         if not callable(f):
-            errors.append(f"{source}: AKShare版本没有{function_name}")
+            errors.append(f'{source}: 当前AKShare没有{function_name}')
             continue
         try:
             d = _normalize_source_columns(f(), source)
-            return d, now_cn()  # retrieval completion time, not exchange timestamp
+            if len(d) < 100:
+                raise RuntimeError('全市场数据不足100只，拒绝当作完整行情')
+            completed = now_cn()
+            quote_at, verified = _parse_quote_times(d['时间戳'])
+            _LAST_SNAPSHOT_META = {
+                'source': source, 'request_finished': completed,
+                'quote_at': quote_at, 'quote_timestamp_verified': verified,
+                'field_availability': {col: int(pd.to_numeric(d[col], errors='coerce').notna().sum())
+                                       for col in ('换手率','量比','流通市值')},
+                'attempts': errors[:],
+            }
+            return d, completed
         except Exception as exc:
-            if function_name.endswith("_em"):
+            if function_name.endswith('_em'):
                 _record_em_failure(exc)
-            errors.append(f"{source}: {type(exc).__name__}: {str(exc)[:115]}")
-    raise RuntimeError(
-        "东方财富与新浪备用接口均不可用。不要连续快速点击重试；云服务器可能受到限流。"
-        " 详细原因：" + " | ".join(errors)
-    )
+            errors.append(f'{source}: {type(exc).__name__}: {str(exc)[:90]}')
+    _LAST_SNAPSHOT_META = {'attempts': errors}
+    raise RuntimeError('所有行情接口均不可用；请检查诊断。' + ' | '.join(errors))
 
 
 def daily_hist(symbol: str) -> pd.DataFrame:
@@ -127,6 +203,8 @@ def daily_hist(symbol: str) -> pd.DataFrame:
             d = f(symbol=symbol, period="daily", start_date=start, end_date=end, adjust="")
             if not isinstance(d, pd.DataFrame) or d.empty:
                 raise RuntimeError("日K数据为空")
+            d.attrs["行情来源"] = "东方财富"
+            d.attrs["成交量单位"] = "手"
             return d
         except Exception as exc:
             _record_em_failure(exc)
@@ -134,8 +212,8 @@ def daily_hist(symbol: str) -> pd.DataFrame:
     else:
         errors.append("东方财富: 限流冷却期已跳过")
     # Sina's data are in English in some AKShare releases.
-    exchange = "sh" if symbol.startswith(("6", "9")) else "bj" if symbol.startswith(("4", "8")) else "sz"
-    for fn_name in ("stock_zh_a_hist_sina", "stock_zh_a_daily_sina", "stock_zh_a_daily"):
+    exchange = exchange_symbol(symbol)[:2]
+    for fn_name in ("stock_zh_a_hist_sina"):
         fn = getattr(ak, fn_name, None)
         if not callable(fn):
             continue
@@ -148,13 +226,15 @@ def daily_hist(symbol: str) -> pd.DataFrame:
                                   "volume":"成交量"})
             if "日期" not in d.columns or "收盘" not in d.columns:
                 raise RuntimeError("备用日K缺少日期或收盘字段")
+            d.attrs["行情来源"] = "新浪财经"
+            d.attrs["成交量单位"] = "股"
             return d
         except Exception as exc:
             errors.append(f"新浪日K:{type(exc).__name__}")
     raise RuntimeError("日K历史源不可用：" + " | ".join(errors))
 
 
-def minute_hist(symbol: str) -> pd.DataFrame:
+def minute_hist(symbol: str, session_date: date | None = None) -> pd.DataFrame:
     """Try Eastmoney, then Sina 1-minute bars with verified column/unit mapping.
 
     Sina's volume is shares, converted to 100-share lots for the screener's
@@ -162,7 +242,7 @@ def minute_hist(symbol: str) -> pd.DataFrame:
     """
     ak = _ak()
     errors: list[str] = []
-    today = now_cn().strftime("%Y-%m-%d")
+    today = (session_date or now_cn().date()).strftime("%Y-%m-%d")
     if not _em_blocked():
         try:
             f = _resolve(ak, "stock_zh_a_hist_min_em")
@@ -170,6 +250,8 @@ def minute_hist(symbol: str) -> pd.DataFrame:
                   end_date=f"{today} 15:01:00", period="1", adjust="")
             if not isinstance(d, pd.DataFrame) or d.empty:
                 raise RuntimeError("东方财富分钟行情为空")
+            d.attrs["行情来源"] = "东方财富"
+            d.attrs["成交量单位"] = "手"
             return d
         except Exception as exc:
             _record_em_failure(exc)
@@ -192,14 +274,16 @@ def minute_hist(symbol: str) -> pd.DataFrame:
             if any(field not in d.columns for field in ("时间", "收盘", "成交量", "成交额")):
                 raise RuntimeError("新浪分钟线缺少时间/价格/成交量/成交额")
             d["时间"] = pd.to_datetime(d["时间"], errors="coerce")
-            d = d[d["时间"].dt.strftime("%Y-%m-%d") == today].copy()
-            if d.empty:
-                raise RuntimeError("新浪最新分钟线并非今天的数据")
+            d = d[d["时间"].dt.date <= date.fromisoformat(today)].copy()
+            if d.empty or not (d["时间"].dt.strftime("%Y-%m-%d") == today).any():
+                raise RuntimeError("新浪分钟线缺少对应交易日的数据")
             # Sina volume is in shares; normalize to lots (100 shares) as
             # required by the existing screener _minute_checks VWAP formula.
             d["成交量"] = pd.to_numeric(d["成交量"], errors="coerce") / 100.0
             d["成交额"] = pd.to_numeric(d["成交额"], errors="coerce")
             d["收盘"] = pd.to_numeric(d["收盘"], errors="coerce")
+            d.attrs["行情来源"] = "新浪财经"
+            d.attrs["成交量单位"] = "手"
             return d
         except Exception as exc:
             errors.append("新浪分钟线：" + type(exc).__name__ + " " + str(exc)[:80])
@@ -246,3 +330,125 @@ def industry_mapping(limit: int = 4, report: Callable[[str], None] | None = None
         _record_em_failure(exc)
         errors.append("行业行情失败：" + type(exc).__name__)
     return mapping, errors
+
+
+def supplement_candidate(row: pd.Series, hist: pd.DataFrame | None, asof: datetime,
+                         *, trusted_quote_date: bool) -> tuple[pd.Series, list[str]]:
+    """Fill fields only when their units and dates are justified.
+
+    Use Sina share volume + 5 historical complete days to compute a transparent
+    *estimated* volume ratio. Do not invent float shares or market capitalisation.
+    """
+    row = row.copy()
+    notes: list[str] = []
+    if pd.isna(row.get('振幅', math.nan)):
+        prev, high, low = (pd.to_numeric(row.get(k), errors='coerce')
+                           for k in ('昨收','最高','最低'))
+        if all(pd.notna(x) and x > 0 for x in (prev,high,low)):
+            row['振幅'] = round((high-low)/prev*100, 4)
+            notes.append('振幅=（最高-最低）/昨收×100，按同源报价计算')
+    source = str(row.get('行情来源',''))
+    quote_volume = pd.to_numeric(row.get('成交量'), errors='coerce')
+    if (trusted_quote_date and source.startswith('新浪') and hist is not None and
+            not hist.empty and str(hist.attrs.get('行情来源','')).startswith('新浪') and
+            (not pd.notna(row.get('量比', math.nan))) and
+            pd.notna(quote_volume) and quote_volume > 0 and trading_minutes(asof) >= 30):
+        d = hist.copy()
+        if '日期' in d and '成交量' in d:
+            d['日期'] = pd.to_datetime(d['日期'], errors='coerce')
+            d['成交量'] = pd.to_numeric(d['成交量'], errors='coerce')
+            prev = d[(d['日期'].dt.date < asof.date()) & (d['成交量'] > 0)].sort_values('日期').tail(5)
+            if len(prev) == 5 and prev['成交量'].mean() > 0:
+                # Same-source per-day volume units cancel in the ratio.
+                ratio = (quote_volume * 240 / trading_minutes(asof)) / float(prev['成交量'].mean())
+                if .01 <= ratio <= 100:
+                    row['量比'] = round(ratio, 3)
+                    row['量比来源'] = '同源成交量估算（非券商实时量比）'
+                    notes.append(f'量比按当前成交量与前5完整交易日均量及已交易分钟估算：{ratio:.2f}')
+    if pd.isna(row.get('流通市值', math.nan)):
+        notes.append('流通市值未获可靠流通股本/实时市值，保持待核实')
+    if pd.isna(row.get('换手率', math.nan)):
+        notes.append('换手率未获可靠流通股本，保持待核实')
+    return row, notes
+
+
+# Tencent's public multi-symbol quote endpoint is a best-effort optional
+# enrichment. The schema indexes and conversions are independently documented,
+# but cloud-IP availability, licensing, and long-term stability are not promised.
+# Missing/contradictory values never count as met criteria.
+
+def tencent_candidate_quotes(codes: list[str], timeout: float = 7.0) -> tuple[dict[str, dict], list[str]]:
+    if not codes:
+        return {}, []
+    try:
+        import requests
+    except ImportError:
+        return {}, ['没有requests依赖，跳过腾讯个股补数']
+    symbols = [exchange_symbol(str(c)) for c in dict.fromkeys(codes)]
+    try:
+        response = requests.get('https://qt.gtimg.cn/q=' + ','.join(symbols), timeout=timeout,
+                                headers={'User-Agent':'Mozilla/5.0'})
+        response.raise_for_status()
+        body = response.content.decode('gb18030', errors='replace')
+    except Exception as exc:
+        return {}, [f'腾讯个股行情不可用：{type(exc).__name__}']
+    out: dict[str, dict] = {}
+    for sym, blob in re.findall(r'v_((?:sh|sz|bj)\d{6})\s*=\s*"([^"]*)"', body):
+        f = blob.split('~')
+        if len(f) <= 49:
+            continue
+        def num(i):
+            try:
+                x = float(f[i].strip())
+                return x if math.isfinite(x) else math.nan
+            except (IndexError, ValueError, TypeError):
+                return math.nan
+        code=sym[2:]
+        px, prev = num(3), num(4)
+        if not (px > 0 and prev > 0 and abs(px/prev - 1) < .5):
+            continue
+        if len(f)>40 and f[40].strip().upper() in ('S','D'):
+            continue
+        try:
+            quoted_at = datetime.strptime(f[30][:14],'%Y%m%d%H%M%S').replace(tzinfo=TZ)
+        except (ValueError,IndexError):
+            continue
+        if not date(2020,1,1) <= quoted_at.date() <= now_cn().date():
+            continue
+        turnover, ratio, cmcap, amplitude = num(38), num(49), num(44), num(43)
+        out[code] = {
+            '最新价': px, '报价时间': quoted_at,
+            '换手率': turnover if 0 <= turnover <= 100 else math.nan,
+            '量比': ratio if .01 <= ratio <= 100 else math.nan,
+            '流通市值': cmcap*1e8 if 0 < cmcap < 500000 else math.nan,
+            '振幅': amplitude if 0 <= amplitude <= 100 else math.nan,
+            '来源': '腾讯行情qt.gtimg.cn（字段44亿元×1e8）',
+        }
+    return out, [] if out else ['腾讯行情没有返回可验证的个股字段/交易日期']
+
+
+def merge_tencent_candidate(row: pd.Series, other: dict | None,
+                            reference: datetime, verified_date: bool) -> tuple[pd.Series, list[str]]:
+    row = row.copy()
+    if not other:
+        return row, []
+    qt = other.get('报价时间')
+    if not verified_date or not isinstance(qt,datetime):
+        return row, ['来源报价时间尚未核实，不跨源合并腾讯指标']
+    ref = reference if reference.tzinfo else reference.replace(tzinfo=TZ)
+    secs = abs((qt-ref).total_seconds())
+    if qt.date()!=ref.date() or secs>600:
+        return row, ['腾讯与主来源行情日期/时间不一致，未合并（避免时间错配）']
+    px = pd.to_numeric(row.get('最新价'), errors='coerce')
+    if not pd.notna(px) or px<=0 or abs(other['最新价']/px-1) > .012:
+        return row, ['腾讯与主来源价格不一致，未合并']
+    notes=[]
+    for key in ('换手率','量比','流通市值','振幅'):
+        value=pd.to_numeric(other.get(key), errors='coerce')
+        old=pd.to_numeric(row.get(key), errors='coerce')
+        if pd.isna(old) and pd.notna(value):
+            row[key]=float(value)
+            if key == '流通市值':
+                row['流通市值亿'] = float(value) / 1e8
+            notes.append(f'{key}：腾讯补数（{qt:%m-%d %H:%M:%S}），双来源价差<=1.2%')
+    return row,notes

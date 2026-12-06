@@ -1,11 +1,14 @@
 """Mobile Streamlit application with A/B research models and transparent evidence."""
 from __future__ import annotations
-from datetime import time
+from datetime import time, datetime, timedelta
 import pandas as pd
+import math
 import streamlit as st
 
 from screener import RULES, MODEL_LABELS, normalize_spot, shortlist, analyze, rank, export_table
-from data_provider import now_cn, spot_snapshot, daily_hist, minute_hist, industry_mapping
+from data_provider import (now_cn, spot_snapshot, daily_hist, minute_hist,
+                           industry_mapping, snapshot_metadata, supplement_candidate,
+                           tencent_candidate_quotes, merge_tencent_candidate)
 
 st.set_page_config(page_title="尾盘选股 V3.0 · 双模型", page_icon="📈", layout="wide", initial_sidebar_state="collapsed")
 st.markdown("""
@@ -19,7 +22,7 @@ h1 {font-size:1.8rem !important} h2 {font-size:1.2rem !important}
 """, unsafe_allow_html=True)
 
 st.title("📈 尾盘选股 V3.0 · 双模型")
-st.caption("手机版 1.1 · A/B独立评分 · 相同数据来源 · 不接证券账户、不自动交易")
+st.caption("手机版 1.4 · 三行情源故障切换 · A/B独立评分 · 相同数据来源 · 不接证券账户、不自动交易")
 
 mode_label = st.radio("筛选模式", ["双模型对比", "A｜杨永兴公开规则参考版", "B｜V3.0优化版"],
                       horizontal=True, label_visibility="collapsed")
@@ -27,7 +30,7 @@ mode = "AB" if mode_label == "双模型对比" else mode_label[0]
 
 with st.sidebar:
     st.header("筛选设置")
-    top_count = st.slider("深度复核数量", 5, 20, 12)
+    top_count = st.slider("深度复核数量", 5, 25, 15)
     show_count = st.slider("展示每套名单数量", 3, 10, 5)
     board_count = st.slider("查询领涨行业数量", 0, 8, 4)
     include_bse = st.checkbox("包含北交所（A模型不适用）", value=False)
@@ -49,7 +52,7 @@ now = now_cn()
 session = (time(9,30) <= now.time() <= time(11,30) or time(13) <= now.time() <= time(15))
 market = "可能处于交易时段（节假日另核实）" if now.weekday() < 5 and session else "非连续交易时段或休市"
 st.caption(f"北京时间：{now:%Y-%m-%d %H:%M:%S} · {market}")
-st.warning("本工具调用AKShare公开行情接口，无法保证交易所级实时性。记录的是程序完成快照请求的时间。深度复核的日K、分钟线可能晚于快照获取。")
+st.warning("V1.4接入东方财富/腾讯/新浪行情故障切换；免费接口可能限流、延迟或字段缺失。取数完成时间绝不等于交易所报价时间，研究结果不自动下单。")
 
 left, right = st.columns([3, 1])
 with left:
@@ -68,10 +71,27 @@ if start:
     try:
         status.info("1/3 查询A股市场快照…")
         raw, snapshot_at = spot_snapshot()
+        meta = snapshot_metadata()
+        quote_at = meta.get('quote_at') if meta.get('quote_timestamp_verified') else None
+        if isinstance(quote_at, datetime):
+            # Quote-derived timestamp is the analysis session, even on weekends.
+            scan_asof = quote_at.replace(tzinfo=now_cn().tzinfo)
+            if scan_asof.time() < time(9, 30) and scan_asof.date() < snapshot_at.date():
+                scan_asof = scan_asof.replace(hour=15, minute=0, second=0)
+        else:
+            scan_asof = snapshot_at
         universe = normalize_spot(raw, include_bse=include_bse)
+        meta['field_availability'] = {
+            k: int(pd.to_numeric(universe[k], errors='coerce').notna().sum())
+            for k in ('换手率','量比','流通市值')
+        }
         sample = shortlist(universe, count=top_count, model=mode)
         progress.progress(20)
-        errors: list[str] = []
+        # One batched request can fill turnover, volume ratio and float cap
+        # for a shortlisted set, without scanning every stock individually.
+        tencent_quotes, tencent_errors = tencent_candidate_quotes(sample['代码'].astype(str).tolist())
+
+        errors: list[str] = list(tencent_errors)
         items = []
         if not sample.empty:
             status.info("2/3 获取强势行业成分股…")
@@ -87,13 +107,21 @@ if start:
                 except Exception as e:
                     errors.append(f"{code} 日K失败：{type(e).__name__}：{str(e)[:80]}")
                 try:
-                    mins = minute_hist(code)
+                    mins = minute_hist(code, session_date=scan_asof.date())
                 except Exception as e:
                     errors.append(f"{code} 分时失败：{type(e).__name__}：{str(e)[:80]}")
+                row, tencent_notes = merge_tencent_candidate(
+                    row, tencent_quotes.get(code), scan_asof,
+                    verified_date=bool(meta.get('quote_timestamp_verified')))
+                row, notes = supplement_candidate(row, hist, scan_asof,
+                                trusted_quote_date=bool(meta.get('quote_timestamp_verified')))
+                row['补算说明'] = tencent_notes + notes
                 board, pct = board_map.get(code, (None, None))
-                items.append(analyze(row, hist, mins, board, pct, snapshot_at))
+                item = analyze(row, hist, mins, board, pct, scan_asof)
+                items.append(item)
                 progress.progress(30 + round(70 * i / len(sample)))
-        st.session_state["report"] = {"time": snapshot_at, "total": len(universe),
+        st.session_state["report"] = {"time": snapshot_at, "quote_asof": scan_asof,
+                                       "meta": meta, "total": len(universe),
                                        "items": items, "errors": errors, "model_run": mode}
         status.success("本次扫描结束 · 请查看A/B排序与缺失项")
     except Exception as e:
@@ -121,7 +149,19 @@ cols = st.columns(3)
 cols[0].metric("有效股票报价", f"{report['total']:,}")
 cols[1].metric("深度复核", len(report["items"]))
 cols[2].metric("快照获取完成", stamp.strftime("%H:%M:%S"))
-st.caption(f"快照请求完成时间：{stamp:%Y-%m-%d %H:%M:%S}（北京时间），并非逐股交易所时间戳。")
+meta = report.get('meta', {})
+quote_at = meta.get('quote_at')
+st.caption(f"请求完成时间：{stamp:%Y-%m-%d %H:%M:%S}（北京时间）；主来源：{meta.get('source','未知')}。")
+if meta.get('quote_timestamp_verified') and isinstance(quote_at, datetime):
+    st.info(f"来源自带行情时间：{quote_at:%Y-%m-%d %H:%M:%S}（源字段解析值）。研究基于该交易日，而非本次请求日。")
+    if quote_at.date() != stamp.date():
+        st.warning('这是上一交易日的历史行情快照，不能作为当前交易日尾盘买入信号。')
+else:
+    st.warning('行情源未提供可确认的有效报价时间：不能证明它是今日的实时行情，尾盘买入判断仅作观察。')
+fields = meta.get('field_availability',{})
+if fields:
+    st.caption('基础字段实际覆盖：' + '、'.join(f'{k} {v}/{report["total"]}只' for k,v in fields.items()))
+
 if not report["items"]:
     st.info("本次没有股票进入宽松初筛范围。")
 else:
@@ -160,15 +200,25 @@ else:
         st.download_button("📥 下载" + model + "模型完整评分CSV", rows.to_csv(index=False).encode("utf-8-sig"),
                            file_name=f"尾盘{model}模型_{stamp:%Y%m%d_%H%M}.csv", mime="text/csv",
                            key=f"dl_{model}", use_container_width=True)
-        st.caption("排序规则：达标项多优先；同分优先缺失更少、未达标项更少。缺失项不会被算为符合。")
+        st.caption("排序规则：达标项多优先；同分优先缺失更少、未达标项更少。缺失项不会被算为符合。推算量比会注明，不等同券商量比。")
+        unknown_items = []
+        for q in candidates:
+            for n, c in q['模型'][model]['检查'].items():
+                if c.status in ('待核实','不适用'):
+                    unknown_items.append(n)
+        if unknown_items:
+            counts = pd.Series(unknown_items).value_counts()
+            st.caption('常见待核实：' + '、'.join(f'{k}（{v}只）' for k,v in counts.head(5).items()))
         for i, s in enumerate(candidates[:show_count], 1):
             m = s["模型"][model]
             with st.expander(f"{i}. {s['名称']}（{s['代码']}）  {m['符合']}/10 · 未达标{m['未达标']} · 待核{m['待核实']}", expanded=(i == 1)):
                 aa, bb, cc = st.columns(3)
                 aa.metric("股价", f"{s['现价']:.2f}")
                 bb.metric("涨幅", f"{s['涨跌幅']:+.2f}%")
-                cc.metric("量比", f"{s['量比']:.2f}")
-                st.caption(f"{m['等级']} · 行业：{s['板块']} · 数据快照完成：{s['取数完成时间']}")
+                cc.metric("量比", f"{s['量比']:.2f}" if math.isfinite(s['量比']) else '待核实')
+                st.caption(f"{m['等级']} · 行业：{s['板块']} · 数据源：{s.get('行情来源','未知')} · 行情参考时间：{s['取数完成时间']}")
+                if s.get('补算说明'):
+                    st.caption('补算/缺口：' + '；'.join(s['补算说明']))
                 detail = []
                 for name, req in RULES[model]:
                     ch = m["检查"][name]

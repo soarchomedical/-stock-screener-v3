@@ -82,13 +82,13 @@ def normalize_spot(raw: pd.DataFrame, include_bse: bool = False) -> pd.DataFrame
     d = raw.copy()
     d["代码"] = d["代码"].astype(str).str.extract(r"(\d{6})", expand=False)
     d["名称"] = d["名称"].astype(str)
-    for col in ["最新价", "涨跌幅", "换手率", "量比", "成交额", "流通市值", "振幅", "最高", "最低", "今开"]:
+    for col in ["最新价", "涨跌幅", "换手率", "量比", "成交额", "流通市值", "振幅", "最高", "最低", "今开", "昨收", "成交量"]:
         if col not in d.columns:
             d[col] = math.nan
         d[col] = d[col].map(number)
     d["成交额亿"] = d["成交额"] / BILLION
     d["流通市值亿"] = d["流通市值"] / BILLION
-    prefix = ("0", "3", "6", "4", "8") if include_bse else ("0", "3", "6")
+    prefix = ("0", "3", "6", "4", "8", "9") if include_bse else ("0", "3", "6")
     d = d[d["代码"].notna() & d["代码"].str.startswith(prefix)]
     d = d[~d["名称"].str.contains(r"ST|退|\*|^N|^C", regex=True, case=False, na=False)]
     d = d[(d["最新价"] > 0) & (d["成交额"] > 0)].drop_duplicates("代码")
@@ -108,7 +108,12 @@ def _five_numeric(row: pd.Series, model: str) -> dict[str, Check]:
                   "成交额": ("成交额亿", 3, None, False)}
     else:
         raise ValueError("未知模型，必须为A或B")
-    return {name: indicator(row.get(field), low, high, strict) for name, (field, low, high, strict) in params.items()}
+    checks = {name: indicator(row.get(field), low, high, strict)
+              for name, (field, low, high, strict) in params.items()}
+    if row.get('量比来源') and checks['量比'].status != '待核实':
+        old = checks['量比']
+        checks['量比'] = Check(old.status, f"{old.actual}（{row['量比来源']}）")
+    return checks
 
 
 def shortlist(frame: pd.DataFrame, count: int = 12, model: str = "AB") -> pd.DataFrame:
@@ -157,7 +162,7 @@ def _daily_checks(hist: pd.DataFrame | None, quote: float, asof: datetime) -> tu
 
 
 def _limit_up_check(hist: pd.DataFrame | None, asof: datetime, symbol: str) -> Check:
-    if not (symbol.startswith("00") or symbol.startswith("60")):
+    if not (symbol.startswith(("00", "001", "60"))):
         return Check("不适用", "该参考模型的9.5%近似阈值仅限非ST主板；创业板/科创板不适用")
     d = _previous_days(hist, asof)
     if len(d) < 21:
@@ -259,7 +264,7 @@ def analyze(row: pd.Series, hist: pd.DataFrame | None, minute: pd.DataFrame | No
             grade = "D级排除"
         # Separate safety veto: do not silently convert an otherwise decent score into a buy signal.
         warning = (risk.status == "未达标")
-        applicable = model == "B" or str(row["代码"]).startswith(("00", "60"))
+        applicable = model == "B" or str(row["代码"]).startswith(("00", "001", "60"))
         if not applicable:
             grade = "模型不适用（非主板）"
         scores[model] = {"检查": checks, "符合": meets, "未达标": fail, "待核实": unknown,
@@ -269,7 +274,9 @@ def analyze(row: pd.Series, hist: pd.DataFrame | None, minute: pd.DataFrame | No
             "量比": number(row.get("量比")), "成交额亿": number(row.get("成交额亿")),
             "流通市值亿": number(row.get("流通市值亿")), "板块": board_name or "—",
             "板块涨幅": board_pct, "风险单项": risk, "minute": minute_used,
-            "模型": scores, "取数完成时间": asof.isoformat(timespec="seconds")}
+            "模型": scores, "取数完成时间": asof.isoformat(timespec="seconds"),
+            "行情来源": row.get('行情来源', '未知'),
+            "补算说明": row.get('补算说明', [])}
 
 
 def rank(items: list[dict[str, Any]], model: str) -> list[dict[str, Any]]:
