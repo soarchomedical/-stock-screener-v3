@@ -22,7 +22,7 @@ h1 {font-size:1.8rem !important} h2 {font-size:1.2rem !important}
 """, unsafe_allow_html=True)
 
 st.title("📈 尾盘选股 V3.0 · 双模型")
-st.caption("手机版 1.5 · 交易日校验及补全增强 · A/B独立评分 · 相同数据来源 · 不接证券账户、不自动交易")
+st.caption("手机版 1.6 · 板块逐股核验增强 · A/B独立评分 · 相同数据来源 · 不接证券账户、不自动交易")
 
 mode_label = st.radio("筛选模式", ["双模型对比", "A｜杨永兴公开规则参考版", "B｜V3.0优化版"],
                       horizontal=True, label_visibility="collapsed")
@@ -32,7 +32,7 @@ with st.sidebar:
     st.header("筛选设置")
     top_count = st.slider("深度复核数量", 5, 25, 15)
     show_count = st.slider("展示每套名单数量", 3, 10, 5)
-    board_count = st.slider("查询领涨行业数量", 0, 8, 4)
+    sector_enabled = st.checkbox("核查候选股所属行业及板块共振（不限前4名）", value=True)
     include_bse = st.checkbox("包含北交所（A模型不适用）", value=False)
     st.divider()
     st.caption("两套模型均研究公开行情，不保证次日上涨。公开参考版并非杨永兴本人确认的官方原版。")
@@ -94,8 +94,9 @@ if start:
         items = []
         if not sample.empty:
             status.info("2/3 获取强势行业成分股…")
-            board_map, board_errors = (industry_mapping(board_count) if session_verified and board_count else ({}, ["交易日期未核实或未启用行业映射"]))
+            board_map, board_errors = (industry_mapping(candidate_codes=sample["代码"].astype(str).tolist(), asof=scan_asof) if session_verified and sector_enabled else ({}, ["交易日期未核实或未启用行业核验"]))
             errors.extend(board_errors)
+            meta["industry_coverage"] = f"{len(board_map)}/{len(sample)}只候选股（多来源核验）"
             progress.progress(30)
             for i, (_, row) in enumerate(sample.iterrows(), 1):
                 code = str(row["代码"])
@@ -161,6 +162,8 @@ else:
     st.warning('没有取得可交叉核实的交易日行情时间：当前仅用于观察，不作为实时尾盘判断。')
 for note in meta.get('session_notes', []):
     st.caption('日期核验：' + note)
+if meta.get("industry_coverage"):
+    st.caption("板块共振数据覆盖：" + meta["industry_coverage"] + "；只对归属与行业涨幅均确认的股票打分。")
 fields = meta.get('field_availability',{})
 if fields:
     st.caption('基础字段实际覆盖：' + '、'.join(f'{k} {v}/{report["total"]}只' for k,v in fields.items()))

@@ -371,46 +371,173 @@ def minute_hist(symbol: str, session_date: date | None = None) -> pd.DataFrame:
     raise RuntimeError("1分钟行情源不可用：" + " | ".join(errors))
 
 
-def industry_mapping(limit: int = 4, report: Callable[[str], None] | None = None) -> tuple[dict[str, tuple[str, float]], list[str]]:
-    """Industry data unavailable must become 'unknown', not a failed score."""
-    if _em_blocked():
-        return {}, ["东方财富处于限流冷却期，行业板块指标待核实"]
-    ak = _ak()
-    errors: list[str] = []
-    mapping: dict[str, tuple[str, float]] = {}
+def _industry_code_set(frame: pd.DataFrame) -> set[str]:
+    """Require actual constituent stock codes; never infer membership from board name."""
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        return set()
+    key = next((k for k in ("代码", "股票代码", "证券代码", "stock_code", "symbol", "code")
+                if k in frame.columns), None)
+    if key is None:
+        return set()
+    out = set()
+    for value in frame[key].dropna():
+        # Some data sources accidentally parse stock codes as integers/floats.
+        if isinstance(value, (int, float)) and math.isfinite(float(value)) and float(value).is_integer():
+            numeric = str(int(value))
+            if 1 <= len(numeric) <= 6:
+                out.add(numeric.zfill(6))
+            continue
+        item = str(value).strip()
+        match = re.search(r"(?<!\d)(\d{6})(?!\d)", item)
+        if match:
+            out.add(match.group(1))
+        elif item.isdigit() and len(item) <= 6:
+            out.add(item.zfill(6))
+    return out
+
+
+def _valid_sector_pct(value) -> float | None:
+    """AKShare board percent fields are percentage points; reject ambiguous data."""
     try:
-        boards = _resolve(ak, "stock_board_industry_name_em")()
-        if not isinstance(boards, pd.DataFrame) or boards.empty:
-            return {}, ["行业排行不可用"]
-        name = next((k for k in ("板块名称", "行业名称", "名称") if k in boards), None)
-        pct = next((k for k in ("涨跌幅", "涨跌幅(%)") if k in boards), None)
-        if not name or not pct:
-            return {}, ["行业排行缺少名称或涨幅字段"]
-        boards = boards.copy()
-        boards[pct] = pd.to_numeric(boards[pct], errors="coerce")
-        boards = boards.dropna(subset=[pct]).sort_values(pct, ascending=False).head(limit)
-        for _, b in boards.iterrows():
-            board, change = str(b[name]), float(b[pct])
-            if report:
-                report(board)
-            try:
-                comp = _resolve(ak, "stock_board_industry_cons_em")(symbol=board)
-                if comp is None or comp.empty:
-                    errors.append(f"{board} 行业成分股为空")
-                    continue
-                key = next((k for k in ("代码", "股票代码", "证券代码") if k in comp), None)
-                if not key:
-                    errors.append(f"{board} 无成分股代码字段")
-                    continue
-                for value in comp[key].dropna():
-                    code = str(value).split(".")[0].zfill(6)
-                    mapping[code] = (board, change)
-            except Exception as exc:
-                errors.append(f"{board} 成分股失败：{type(exc).__name__}")
-    except Exception as exc:
-        _record_em_failure(exc)
-        errors.append("行业行情失败：" + type(exc).__name__)
-    return mapping, errors
+        v = float(str(value).strip().replace("%", "").replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and -30 <= v <= 30 else None
+
+
+def _sector_rows(df: pd.DataFrame, *, sina: bool):
+    """Enumerate ALL boards, without sorting/truncating by percent change."""
+    if not isinstance(df, pd.DataFrame) or df.empty:
+        return []
+    name_col = next((x for x in (("板块", "板块名称", "行业名称", "名称") if sina else
+                                ("板块名称", "行业名称", "名称")) if x in df.columns), None)
+    pct_col = next((x for x in ("涨跌幅", "涨跌幅(%)", "涨幅") if x in df.columns), None)
+    label_col = next((x for x in ("label", "板块代码", "代码") if x in df.columns), None) if sina else None
+    if not name_col or not pct_col or (sina and not label_col):
+        return []
+    rows=[]
+    for _,r in df.iterrows():
+        pct=_valid_sector_pct(r.get(pct_col))
+        nm=str(r.get(name_col, '')).strip()
+        lab=str(r.get(label_col, '')).strip() if sina else nm
+        if nm and lab and pct is not None and nm.lower() not in ('nan', 'none'):
+            rows.append((nm, lab, pct))
+    return rows
+
+
+def industry_mapping(limit: int = 0, report: Callable[[str], None] | None = None,
+                     *, candidate_codes=None, asof: datetime | None = None,
+                     max_seconds: float = 27.0) -> tuple[dict[str, tuple[str, float]], list[str]]:
+    """Candidate-driven sector mapping, never top-N leaderboard filtering.
+
+    Eastmoney: use complete industry list + individual industry classification;
+    verify actual constituents when available. Sina: get ALL industry quotes and
+    verify membership via same-provider stock_sector_detail. No fabricated sector
+    membership or percentage. Bounded work avoids runaway Streamlit scans.
+    """
+    import time as _time
+    errors: list[str] = []
+    targets = {str(c).strip().zfill(6) for c in (candidate_codes or []) if re.fullmatch(r"\d{1,6}", str(c).strip())}
+    if not targets:
+        return {}, ["未传入候选股代码，无法做逐股板块核实"]
+    if asof is None:
+        return {}, ["没有已确认的行情交易时间，行业共振保持待核实"]
+    asof = asof if asof.tzinfo else asof.replace(tzinfo=TZ)
+    current = now_cn()
+    # Sector snapshots have no reliable exchange timestamp. Do not merge them
+    # with a previous trading day or a historical snapshot.
+    if asof.date() != current.date() or abs((current - asof).total_seconds()) > 1200:
+        return {}, ["行情与行业报价不在同一交易日或相差超过20分钟，拒绝跨时段评分"]
+    if current.weekday() >= 5 or current.time() < time(9, 25) or current.time() > time(15, 10):
+        return {}, ["当前不在交易日时段，行业指数无法与本轮报价可靠同步"]
+
+    start = _time.monotonic()
+    result: dict[str, tuple[str,float]] = {}
+    ak = _ak()
+    # Try Eastmoney only when its IP has not been rate-limited.
+    if not _em_blocked():
+        try:
+            allboards = _resolve(ak, "stock_board_industry_name_em")()
+            board_rows = _sector_rows(allboards, sina=False)
+            board_pcts = {name: pct for name, _label, pct in board_rows}
+            lookup = getattr(ak, "stock_individual_info_em", None)
+            cons = getattr(ak, "stock_board_industry_cons_em", None)
+            if not board_pcts:
+                errors.append("东财行业列表无有效板块名称/涨幅字段")
+            elif not callable(lookup):
+                errors.append("东财缺少个股所属行业查询接口")
+            else:
+                # Only inspect candidate stocks, not arbitrary top-gainer boards.
+                by_name: dict[str, set[str]] = {}
+                for code in sorted(targets):
+                    if _time.monotonic() - start > max_seconds * .55:
+                        errors.append("东财逐股行业核验达到时间上限，切换新浪补齐")
+                        break
+                    try:
+                        info = lookup(symbol=code)
+                        if not isinstance(info, pd.DataFrame) or info.empty:
+                            continue
+                        name = None
+                        # Individual_info_em normally returns columns 'item' / 'value'.
+                        item_col = next((x for x in ("item", "项目", "指标") if x in info.columns), None)
+                        val_col = next((x for x in ("value", "值", "数据") if x in info.columns), None)
+                        if item_col and val_col:
+                            f = info[info[item_col].astype(str).str.contains("行业", na=False)]
+                            if not f.empty:
+                                name = str(f.iloc[0][val_col]).strip()
+                        elif "行业" in info.columns:
+                            name = str(info.iloc[0]["行业"]).strip()
+                        if not name or name not in board_pcts or not callable(cons):
+                            continue
+                        if name not in by_name:
+                            members = cons(symbol=name)
+                            by_name[name] = _industry_code_set(members)
+                        if code in by_name[name]:
+                            result[code] = (name, board_pcts[name])
+                            if report:
+                                report(f"东财行业核实：{code} {name}")
+                    except Exception as exc:
+                        _record_em_failure(exc)
+                        errors.append(f"东财{code}行业归属查询失败：{type(exc).__name__}")
+                        if _em_blocked():
+                            break
+        except Exception as exc:
+            _record_em_failure(exc)
+            errors.append(f"东方财富行业列表不可用：{type(exc).__name__}")
+    else:
+        errors.append("东方财富IP限流，改走新浪行业核实")
+
+    missing = targets - set(result)
+    if missing and _time.monotonic() - start < max_seconds:
+        try:
+            sector_spot = _resolve(ak, "stock_sector_spot")
+            sector_detail = _resolve(ak, "stock_sector_detail")
+            board_rows = _sector_rows(sector_spot(indicator="新浪行业"), sina=True)
+            if not board_rows:
+                errors.append("新浪行业列表缺少名称、label或涨跌幅字段")
+            else:
+                checked=0
+                for name, label, pct in board_rows:
+                    if not missing or _time.monotonic()-start > max_seconds:
+                        break
+                    try:
+                        members = _industry_code_set(sector_detail(sector=label))
+                        checked += 1
+                        for code in (missing & members):
+                            result[code] = (f"{name}（新浪行业）", pct)
+                            if report:
+                                report(f"新浪行业核实：{code} {name}")
+                        missing -= members
+                    except Exception as exc:
+                        if checked < 3:
+                            errors.append(f"新浪行业成分接口失败（{name}）：{type(exc).__name__}")
+                if missing:
+                    errors.append(f"新浪扫描{checked}/{len(board_rows)}个行业，尚有{len(missing)}只候选股未核实（可考虑扩大查询时间）")
+        except Exception as exc:
+            errors.append(f"新浪行业来源不可用：{type(exc).__name__}: {str(exc)[:80]}")
+    if not result:
+        errors.append("本轮没有确认任何候选股的所属行业和行业涨幅，板块共振不计分")
+    return result, errors
 
 
 def supplement_candidate(row: pd.Series, hist: pd.DataFrame | None, asof: datetime,
