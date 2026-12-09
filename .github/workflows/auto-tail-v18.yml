@@ -1,0 +1,72 @@
+name: Chaoge V1.8 tail-session research
+
+on:
+  # GitHub schedule uses UTC. Beijing time = UTC + 8h.
+  # Queue delays are possible: schedules are not guaranteed completion times.
+  schedule:
+    - cron: "27,37,43,47,50,52 6 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chaoge-tail-session-report
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout main code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Restore previous report from independent data branch
+        shell: bash
+        run: |
+          mkdir -p reports
+          if git fetch origin reports-v18; then
+            git show FETCH_HEAD:reports/latest.json > reports/latest.json || true
+          fi
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Collect verified A-share research data
+        env:
+          TZ: Asia/Shanghai
+        run: python auto_runner.py
+      - name: Publish report WITHOUT redeploying Streamlit
+        if: always()
+        shell: bash
+        run: |
+          test -s reports/latest.json || { echo "No report available"; exit 1; }
+          # Write on a separate branch; do NOT repeatedly update Streamlit's main branch.
+          if git ls-remote --exit-code --heads origin reports-v18 > /dev/null; then
+            git fetch origin reports-v18
+            git worktree add -B reports-v18 /tmp/chaoge-reports origin/reports-v18
+          else
+            git worktree add -b reports-v18 /tmp/chaoge-reports
+          fi
+          mkdir -p /tmp/chaoge-reports/reports
+          cp reports/latest.json /tmp/chaoge-reports/reports/latest.json
+          cd /tmp/chaoge-reports
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add reports/latest.json
+          if git diff --cached --quiet; then
+            echo "No report changes"
+            exit 0
+          fi
+          git commit -m "Refresh scheduled tail-session research report [skip ci]"
+          for attempt in 1 2 3; do
+            git pull --rebase origin reports-v18 2>/dev/null || true
+            if git push origin HEAD:reports-v18; then exit 0; fi
+            sleep 4
+          done
+          exit 1
