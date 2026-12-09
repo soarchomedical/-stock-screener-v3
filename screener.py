@@ -133,6 +133,168 @@ def shortlist(frame: pd.DataFrame, count: int = 12, model: str = "AB") -> pd.Dat
                          ascending=[False, True, False, False]).head(count).reset_index(drop=True)
 
 
+
+def discovery_pool(frame: pd.DataFrame, count: int = 160, model: str = "AB") -> pd.DataFrame:
+    """Select a diversified *wide* pool before auxiliary quote fields are fetched.
+
+    Works with a Sina snapshot which has no turnover/volume-ratio/float-cap.
+    Unlike the old top-15 shortlist, this avoids an early hard cut at a single
+    target percentage. The cap is disclosed: it is not exhaustive full-market
+    screening unless the primary source contains all five numeric fields.
+    """
+    if frame.empty:
+        return frame.copy()
+    count = max(15, int(count))
+    d = frame[(frame["涨跌幅"] >= .5) & (frame["涨跌幅"] <= 7)
+              & (frame["成交额亿"] >= 1)].copy()
+    if d.empty:
+        return d
+    # Stable, broad per-interval allocation, avoiding overfitting to 4.00%.
+    # Each band is balanced between liquidity and proximity to that band center.
+    bands = [(0.5, 1.5), (1.5, 2.5), (2.5, 3.5), (3.5, 4.5),
+             (4.5, 5.5), (5.5, 7.00001)]
+    chunks: list[pd.DataFrame] = []
+    allocated = set()
+    per_band = max(1, count // len(bands))
+    for lo, hi in bands:
+        seg = d[(d["涨跌幅"] >= lo) & (d["涨跌幅"] < hi)].copy()
+        if seg.empty:
+            continue
+        center = (lo + hi) / 2
+        seg["_abs_pct"] = (seg["涨跌幅"] - center).abs()
+        # Distribute half of the positions towards liquidity and the rest
+        # towards near-center percent moves. Stable code tie breakers.
+        by_liq = seg.sort_values(["成交额亿", "_abs_pct", "代码"],
+                                 ascending=[False, True, True])
+        by_center = seg.sort_values(["_abs_pct", "成交额亿", "代码"],
+                                    ascending=[True, False, True])
+        half = max(1, per_band // 2)
+        merged = pd.concat([by_liq.head(half), by_center.head(per_band)]).drop_duplicates("代码")
+        block = merged.head(per_band)
+        chunks.append(block)
+        allocated.update(block["代码"].astype(str).tolist())
+    result = pd.concat(chunks) if chunks else d.iloc[0:0].copy()
+    remaining = count - len(result)
+    if remaining > 0:
+        spare = d[~d["代码"].isin(allocated)].copy()
+        spare["_balance"] = (spare["涨跌幅"] - 3.3).abs()
+        # Use a second liquidity-aware pass to fill underpopulated bands.
+        spare = spare.sort_values(["成交额亿", "_balance", "代码"],
+                                  ascending=[False, True, True])
+        result = pd.concat([result, spare.head(remaining)])
+    return result.drop(columns=["_abs_pct", "_balance"], errors="ignore").reset_index(drop=True)
+
+
+def rerank_enriched(frame: pd.DataFrame, count: int = 15, model: str = "AB") -> pd.DataFrame:
+    """Re-rank after supplementing the five basic numerical fields.
+
+    A/B mode reserves coverage for both A (main board only) and B, so one
+    model cannot crowd all of the other model's shortlist positions out.
+    Missing data never become passing conditions. This is *not* full scoring;
+    full 10-check assessment is still done later in analyze().
+    """
+    if frame.empty:
+        return frame.copy()
+    d = frame.copy()
+    models = ["A", "B"] if model == "AB" else [model]
+    for m in models:
+        values = [_five_numeric(row, m) for _, row in d.iterrows()]
+        d[f"{m}基础符合"] = [sum(v.status == "符合" for v in checks.values())
+                           for checks in values]
+        d[f"{m}基础待核"] = [sum(v.status in ("待核实", "不适用") for v in checks.values())
+                           for checks in values]
+        d[f"{m}基础未达标"] = [sum(v.status == "未达标" for v in checks.values())
+                             for checks in values]
+    d["宽筛资格"] = ((d["涨跌幅"] >= .5) & (d["涨跌幅"] <= 7)
+                    & (d["成交额亿"] >= 1))
+    d["涨幅距离"] = d["涨跌幅"].apply(lambda v: min(abs(v - 4), abs(v - 2.5)))
+    d["量比排序"] = pd.to_numeric(d["量比"], errors="coerce").clip(lower=0, upper=6).fillna(0)
+
+    def order(one):
+        return d.sort_values(["宽筛资格", f"{one}基础符合", f"{one}基础待核",
+                              f"{one}基础未达标", "量比排序", "成交额亿", "涨幅距离", "代码"],
+                             ascending=[False, False, True, True, False, False, True, True],
+                             kind="mergesort")
+
+    if model != "AB":
+        singles = order(model)
+        if model == "A":
+            singles = singles[singles["代码"].astype(str).str.startswith(("00", "001", "60"))]
+        return singles.head(count).reset_index(drop=True)
+    a = order("A")
+    a = a[a["代码"].astype(str).str.startswith(("00", "001", "60"))]
+    b = order("B")
+    # Deduplicate while keeping a balanced representation from each model.
+    chosen, seen = [], set()
+    quotas = [(a, max(1, count // 2)), (b, count - max(1, count // 2))]
+    for table, quota in quotas:
+        taken = 0
+        for code in table["代码"].astype(str):
+            if code in seen:
+                continue
+            chosen.append(code); seen.add(code); taken += 1
+            if taken >= quota:
+                break
+    # When A and B overlap, refill the unoccupied places with the best
+    # remaining candidates instead of reducing the deep review count.
+    if len(chosen) < count:
+        fallback = d.copy()
+        fallback["_max_pass"] = fallback[["A基础符合", "B基础符合"]].max(axis=1)
+        fallback["_min_unk"] = fallback[["A基础待核", "B基础待核"]].min(axis=1)
+        fallback = fallback.sort_values(["宽筛资格", "_max_pass", "_min_unk", "成交额亿", "代码"],
+                                       ascending=[False, False, True, False, True], kind="mergesort")
+        for code in fallback["代码"].astype(str):
+            if code not in seen:
+                chosen.append(code);seen.add(code)
+            if len(chosen) == count:
+                break
+    table = d.set_index("代码", drop=False)
+    return table.loc[chosen[:count]].reset_index(drop=True)
+
+
+def lock_candidate_list(existing: dict | None, current_codes: list[str],
+                        snapshot_at: datetime, quote_at: datetime, quote_verified: bool,
+                        mode: str, count: int) -> tuple[list[str], dict | None]:
+    """Lock a verified day's first post-14:45 shortlist in this session.
+
+    The lock is deliberately not persisted between browser/server sessions. If
+    reopened, the UI must disclose its new capture time rather than pretend
+    an old 14:45 list survived. No stale quote values are saved here.
+    """
+    day = snapshot_at.date().isoformat()
+    if (existing and existing.get("day") == day and existing.get("mode") == mode
+            and existing.get("count") == count):
+        return list(existing["codes"]), existing
+    lock = None
+    codes = list(dict.fromkeys(map(str, current_codes)))[:count]
+    if (quote_verified and quote_at.date() == snapshot_at.date()
+            and quote_at.time() >= time(14, 45)):
+        lock = {"day": day, "mode": mode, "count": count,
+                "codes": list(codes), "captured": quote_at}
+    return codes, lock
+
+
+def score_changes(previous: list[dict], current: list[dict]) -> list[dict[str, str]]:
+    """Visible per-model changes, retaining unchanged membership for the day."""
+    before = {str(x["代码"]): x for x in previous}
+    changed = []
+    for x in current:
+        code = str(x["代码"])
+        old = before.get(code)
+        if old is None:
+            changed.append({"代码": code, "名称": str(x["名称"]), "变化": "本次首次出现"})
+            continue
+        for m in ("A", "B"):
+            old_check = old["模型"][m]["检查"]
+            new_check = x["模型"][m]["检查"]
+            diffs = [f"{key}:{old_check[key].status}→{new_check[key].status}"
+                     for key in new_check if key in old_check
+                     and old_check[key].status != new_check[key].status]
+            if diffs:
+                changed.append({"代码": code, "名称": str(x["名称"]),
+                                "变化": f"{m}模型 " + "；".join(diffs)})
+    return changed
+
 def _previous_days(hist: pd.DataFrame | None, asof: datetime) -> pd.DataFrame:
     if hist is None or hist.empty or "日期" not in hist or "收盘" not in hist:
         return pd.DataFrame()

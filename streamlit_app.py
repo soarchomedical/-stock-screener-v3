@@ -5,7 +5,8 @@ import pandas as pd
 import math
 import streamlit as st
 
-from screener import RULES, MODEL_LABELS, normalize_spot, shortlist, analyze, rank, export_table
+from screener import (RULES, MODEL_LABELS, normalize_spot, discovery_pool,
+                      rerank_enriched, lock_candidate_list, score_changes, analyze, rank, export_table)
 from data_provider import (now_cn, spot_snapshot, daily_hist, minute_hist,
                            industry_mapping, snapshot_metadata, supplement_candidate,
                            tencent_candidate_quotes, merge_tencent_candidate, resolve_session_time)
@@ -22,7 +23,7 @@ h1 {font-size:1.8rem !important} h2 {font-size:1.2rem !important}
 """, unsafe_allow_html=True)
 
 st.title("📈 尾盘选股 V3.0 · 双模型")
-st.caption("手机版 1.6 · 板块逐股核验增强 · A/B独立评分 · 相同数据来源 · 不接证券账户、不自动交易")
+st.caption("手机版 1.7 · 稳定候选池与两阶段补数 · A/B独立评分 · 相同数据来源 · 不接证券账户、不自动交易")
 
 mode_label = st.radio("筛选模式", ["双模型对比", "A｜杨永兴公开规则参考版", "B｜V3.0优化版"],
                       horizontal=True, label_visibility="collapsed")
@@ -30,11 +31,18 @@ mode = "AB" if mode_label == "双模型对比" else mode_label[0]
 
 with st.sidebar:
     st.header("筛选设置")
-    top_count = st.slider("深度复核数量", 5, 25, 15)
+    top_count = st.slider("固定深度复核数量", 5, 25, 15)
+    pool_size = st.slider("宽筛候选池规模", 100, 200, 160, step=20)
     show_count = st.slider("展示每套名单数量", 3, 10, 5)
     sector_enabled = st.checkbox("核查候选股所属行业及板块共振（不限前4名）", value=True)
     include_bse = st.checkbox("包含北交所（A模型不适用）", value=False)
     st.divider()
+    st.caption("同一浏览器会话：14:45后首次核验时固定候选名单，后续刷新只更新这批股票；退出/重启后可能丢失。")
+    if st.button("重新建立本日候选池", use_container_width=True):
+        st.session_state.pop("fixed_pool", None)
+        st.session_state.pop("previous_items", None)
+        st.session_state.pop("report", None)
+        st.rerun()
     st.caption("两套模型均研究公开行情，不保证次日上涨。公开参考版并非杨永兴本人确认的官方原版。")
     st.caption("取数完成时间 ≠ 交易所逐股报价时间，免费接口可能延迟。")
 
@@ -52,7 +60,7 @@ now = now_cn()
 session = (time(9,30) <= now.time() <= time(11,30) or time(13) <= now.time() <= time(15))
 market = "可能处于交易时段（节假日另核实）" if now.weekday() < 5 and session else "非连续交易时段或休市"
 st.caption(f"北京时间：{now:%Y-%m-%d %H:%M:%S} · {market}")
-st.warning("V1.4接入东方财富/腾讯/新浪行情故障切换；免费接口可能限流、延迟或字段缺失。取数完成时间绝不等于交易所报价时间，研究结果不自动下单。")
+st.warning("V1.7先扩展宽筛池、补行情再排序；当日候选池在当前浏览器会话固定。免费接口可能延迟或缺字段，研究结果不自动下单。")
 
 left, right = st.columns([3, 1])
 with left:
@@ -61,6 +69,8 @@ with right:
     if st.button("清空", use_container_width=True):
         st.session_state.pop("report", None)
         st.session_state.pop("error", None)
+        st.session_state.pop("fixed_pool", None)
+        st.session_state.pop("previous_items", None)
         st.rerun()
 
 if start:
@@ -69,65 +79,130 @@ if start:
     progress = st.progress(0)
     status = st.empty()
     try:
-        status.info("1/3 查询A股市场快照…")
+        status.info("1/4 获取全市场快照，建立分层宽筛池…")
         raw, snapshot_at = spot_snapshot()
         meta = snapshot_metadata()
         universe = normalize_spot(raw, include_bse=include_bse)
-        meta['field_availability'] = {
-            k: int(pd.to_numeric(universe[k], errors='coerce').notna().sum())
-            for k in ('换手率','量比','流通市值')
+        meta["field_availability"] = {
+            k: int(pd.to_numeric(universe[k], errors="coerce").notna().sum())
+            for k in ("换手率", "量比", "流通市值")
         }
-        sample = shortlist(universe, count=top_count, model=mode)
+        wide = discovery_pool(universe, count=pool_size, model=mode)
+        meta["wide_total"] = len(wide)
+        # Preserve a day-locked set, not a continuously changing top-15.
+        old_lock = st.session_state.get("fixed_pool")
+        if old_lock and (old_lock["day"] != snapshot_at.date().isoformat()
+                         or old_lock["mode"] != mode
+                         or old_lock["count"] != top_count):
+            st.session_state.pop("fixed_pool", None)
+            old_lock = None
+            st.session_state.pop("previous_items", None)
+        status.info("2/4 分批获取腾讯补全数据，按五项基础指标重新排序…")
+        # Refresh locked members even if they are no longer present in today's
+        # wide pre-pool; the UI must not silently discard yesterday's leaders.
+        target_codes = list(dict.fromkeys(wide["代码"].astype(str).tolist() +
+                                            (old_lock["codes"] if old_lock else [])))
+        quotes, tencent_errors = {}, []
+        for offset in range(0, len(target_codes), 40):
+            part, issues = tencent_candidate_quotes(target_codes[offset:offset+40])
+            quotes.update(part)
+            tencent_errors.extend(issues)
         progress.progress(20)
-        # One batched request can fill turnover, volume ratio and float cap
-        # for a shortlisted set, without scanning every stock individually.
-        tencent_quotes, tencent_errors = tencent_candidate_quotes(sample['代码'].astype(str).tolist())
+        # First cross-check independently dated Tencent prices against the wide pool.
         scan_asof, session_verified, session_origin, date_notes = resolve_session_time(
-            meta, snapshot_at, sample, tencent_quotes)
-        meta['session_verified'] = session_verified
-        meta['session_origin'] = session_origin
-        meta['session_notes'] = date_notes
-
-        errors: list[str] = list(tencent_errors)
+            meta, snapshot_at, wide, quotes)
+        meta["session_verified"] = session_verified
+        meta["session_origin"] = session_origin
+        meta["session_notes"] = date_notes
+        errors = list(tencent_errors)
         if not session_verified:
-            errors.append('交易日期未核实：已暂停本轮日K、分钟线和板块的时点评分，避免把休市快照错标为尾盘')
+            errors.append("交易日期未核实：日K、分钟线和板块的时点评分保持待核实")
+
+        def enrich(record):
+            row, notes = merge_tencent_candidate(record, quotes.get(str(record["代码"])),
+                                                 scan_asof, verified_date=session_verified)
+            row["补算说明"] = notes
+            return row
+
+        broad_enriched = pd.DataFrame([enrich(row) for _, row in wide.iterrows()])
+        if broad_enriched.empty:
+            broad_enriched = wide.copy()
+        # Important: only NOW truncate to the 15 deep-analysis positions.
+        dynamic_top = rerank_enriched(broad_enriched, count=top_count, model=mode)
+        dynamic_codes = dynamic_top["代码"].astype(str).tolist()
+        meta["enriched_coverage"] = {
+            k: int(pd.to_numeric(broad_enriched[k], errors="coerce").notna().sum())
+            for k in ("换手率", "量比", "流通市值")
+        }
+        fixed_codes, new_lock = lock_candidate_list(
+            old_lock, dynamic_codes, snapshot_at, scan_asof,
+            session_verified, mode, top_count)
+        if new_lock:
+            st.session_state["fixed_pool"] = new_lock
+        locked = new_lock is not None
+        lock_time = new_lock["captured"] if new_lock else scan_asof
+        meta["locked"] = locked
+        meta["lock_time"] = lock_time
+        meta["dynamic_candidates"] = dynamic_codes
+        meta["new_watch"] = [code for code in dynamic_codes if code not in fixed_codes]
+        meta["fallen_from_dynamic"] = [code for code in fixed_codes if code not in dynamic_codes]
+        meta["lock_codes"] = list(fixed_codes)
+
+        # Source prices/volume must always come from the CURRENT scan; never
+        # re-use the frozen timestamp's stale quotes as current information.
+        now_rows = {str(row["代码"]): row for _, row in universe.iterrows()}
+        select_rows = []
+        missing_codes = []
+        for code in fixed_codes:
+            src = now_rows.get(code)
+            if src is None:
+                missing_codes.append(code)
+                continue
+            select_rows.append(enrich(src))
+        sample = pd.DataFrame(select_rows)
+        meta["quote_missing_codes"] = missing_codes
+        progress.progress(34)
+        status.info("3/4 核验固定候选股所属行业…")
+        board_map, board_errors = (industry_mapping(candidate_codes=sample["代码"].astype(str).tolist(),
+                               asof=scan_asof) if session_verified and sector_enabled and not sample.empty
+                                   else ({}, ["交易日期未核实、无候选股或未启用行业核验"]))
+        errors.extend(board_errors)
+        meta["industry_coverage"] = f"{len(board_map)}/{len(sample)}只候选股（多来源核验）"
+        progress.progress(40)
         items = []
-        if not sample.empty:
-            status.info("2/3 获取强势行业成分股…")
-            board_map, board_errors = (industry_mapping(candidate_codes=sample["代码"].astype(str).tolist(), asof=scan_asof) if session_verified and sector_enabled else ({}, ["交易日期未核实或未启用行业核验"]))
-            errors.extend(board_errors)
-            meta["industry_coverage"] = f"{len(board_map)}/{len(sample)}只候选股（多来源核验）"
-            progress.progress(30)
-            for i, (_, row) in enumerate(sample.iterrows(), 1):
-                code = str(row["代码"])
-                status.info(f"3/3 日K与分钟线核验：{i}/{len(sample)}  {row['名称']} ({code})")
-                hist = mins = None
-                try:
-                    if session_verified:
-                        hist = daily_hist(code)
-                except Exception as e:
-                    errors.append(f"{code} 日K失败：{type(e).__name__}：{str(e)[:80]}")
-                try:
-                    if session_verified:
-                        mins = minute_hist(code, session_date=scan_asof.date())
-                except Exception as e:
-                    errors.append(f"{code} 分时失败：{type(e).__name__}：{str(e)[:80]}")
-                row, tencent_notes = merge_tencent_candidate(
-                    row, tencent_quotes.get(code), scan_asof,
-                    verified_date=session_verified)
-                row, notes = supplement_candidate(row, hist, scan_asof,
-                                trusted_quote_date=session_verified)
-                row['补算说明'] = tencent_notes + notes
-                board, pct = board_map.get(code, (None, None))
-                item = analyze(row, hist, mins, board, pct, scan_asof)
-                items.append(item)
-                progress.progress(30 + round(70 * i / len(sample)))
+        for i, (_, row) in enumerate(sample.iterrows(), 1):
+            code = str(row["代码"])
+            status.info(f"4/4 日K、分钟线及双模型核验：{i}/{len(sample)}  {row['名称']}（{code}）")
+            hist = mins = None
+            try:
+                if session_verified:
+                    hist = daily_hist(code)
+            except Exception as exc:
+                errors.append(f"{code} 日K失败：{type(exc).__name__}：{str(exc)[:80]}")
+            try:
+                if session_verified:
+                    mins = minute_hist(code, session_date=scan_asof.date())
+            except Exception as exc:
+                errors.append(f"{code} 分时失败：{type(exc).__name__}：{str(exc)[:80]}")
+            row, notes = supplement_candidate(row, hist, scan_asof,
+                        trusted_quote_date=session_verified)
+            row["补算说明"] = row.get("补算说明", []) + notes
+            board, pct = board_map.get(code, (None, None))
+            items.append(analyze(row, hist, mins, board, pct, scan_asof))
+            progress.progress(40 + round(60*i/max(1,len(sample))))
+        previous = st.session_state.get("previous_items")
+        changes = []
+        if previous and previous["day"] == snapshot_at.date().isoformat() and previous["mode"] == mode:
+            changes = score_changes(previous["items"], items)
+        st.session_state["previous_items"] = {
+            "day": snapshot_at.date().isoformat(), "mode": mode, "items": items,
+        }
         st.session_state["report"] = {"time": snapshot_at, "quote_asof": scan_asof,
-                                       "meta": meta, "total": len(universe),
-                                       "items": items, "errors": errors, "model_run": mode}
-        status.success("本次扫描结束 · 请查看A/B排序与缺失项")
-    except Exception as e:
-        st.session_state["error"] = f"{type(e).__name__}: {str(e)}"
+                     "meta": meta, "total": len(universe), "items": items,
+                     "errors": errors, "model_run": mode, "changes": changes}
+        status.success("扫描完成：宽筛补数后排序；固定候选池已更新本轮评分")
+    except Exception as exc:
+        st.session_state["error"] = f"{type(exc).__name__}: {str(exc)}"
         status.error("数据源不可用：没有输出假行情或模拟排名。")
         progress.empty()
 
@@ -138,7 +213,7 @@ if st.session_state.get("error"):
 report = st.session_state.get("report")
 if not report:
     st.subheader("如何使用")
-    st.write("先选择 **双模型对比**（推荐）或单个模型，点击 **一键开始尾盘选股**。系统按基础5项初筛，随后对入围股票做日K、分钟线和板块核验。")
+    st.write("先扩展100–200只宽筛池，批量补齐换手率/量比/流通市值，再按5项指标排序截取深度核验股。14:45后首次有效扫描固定候选池，后续扫描追踪同批股票。")
     st.info("14:45–14:55更适合判断尾盘形态；上午运行时尾盘指标会自动保持『待核实』。模型评分仅供研究，不能代替当时的可成交报价。")
     st.stop()
 
@@ -152,6 +227,7 @@ cols[0].metric("有效股票报价", f"{report['total']:,}")
 cols[1].metric("深度复核", len(report["items"]))
 cols[2].metric("快照获取完成", stamp.strftime("%H:%M:%S"))
 meta = report.get('meta', {})
+st.caption(f"两段选股：全市场{report['total']}只 → 分层宽筛{meta.get('wide_total',0)}只 → 腾讯批量补数 → 重新排序 → 固定{len(meta.get('lock_codes',[]))}只深度复核。")
 quote_at = meta.get('quote_at')
 st.caption(f"请求完成时间：{stamp:%Y-%m-%d %H:%M:%S}（北京时间）；主来源：{meta.get('source','未知')}。")
 if meta.get('session_verified') and isinstance(report.get('quote_asof'), datetime):
@@ -162,11 +238,28 @@ else:
     st.warning('没有取得可交叉核实的交易日行情时间：当前仅用于观察，不作为实时尾盘判断。')
 for note in meta.get('session_notes', []):
     st.caption('日期核验：' + note)
+if meta.get("locked"):
+    st.info(f"本会话今日固定候选池建立于 {meta['lock_time']:%H:%M:%S}；之后重复扫描只复核这些股票，动态新入围股票单独列出。")
+else:
+    st.warning("当前尚未锁定尾盘池（未到14:45或交易日期尚未核实）。下次扫描仍会重新形成初筛名单。")
+if meta.get("new_watch"):
+    with st.expander(f"新增观察股（{len(meta['new_watch'])}只，未替换固定候选池）"):
+        st.write("、".join(meta['new_watch']))
+if meta.get("fallen_from_dynamic"):
+    st.caption("原固定池中本轮不在动态前列（继续跟踪而不自动剔除）：" + "、".join(meta["fallen_from_dynamic"]))
+if meta.get("quote_missing_codes"):
+    st.error("当前行情快照缺失的固定候选股（未沿用旧价格）：" + "、".join(meta["quote_missing_codes"]))
+if report.get("changes"):
+    with st.expander(f"与上轮相比的指标变化（{len(report['changes'])}条）"):
+        st.dataframe(pd.DataFrame(report["changes"]), hide_index=True, use_container_width=True)
+if meta.get("enriched_coverage"):
+    v=meta["enriched_coverage"]
+    st.caption("宽筛池腾讯补全后覆盖："+"、".join(f"{k} {n}/{meta['wide_total']}只" for k,n in v.items()))
 if meta.get("industry_coverage"):
     st.caption("板块共振数据覆盖：" + meta["industry_coverage"] + "；只对归属与行业涨幅均确认的股票打分。")
 fields = meta.get('field_availability',{})
 if fields:
-    st.caption('基础字段实际覆盖：' + '、'.join(f'{k} {v}/{report["total"]}只' for k,v in fields.items()))
+    st.caption('原始主行情字段覆盖（不含补齐数据）：' + '、'.join(f'{k} {v}/{report["total"]}只' for k,v in fields.items()))
 
 if not report["items"]:
     st.info("本次没有股票进入宽松初筛范围。")
@@ -206,7 +299,7 @@ else:
         st.download_button("📥 下载" + model + "模型完整评分CSV", rows.to_csv(index=False).encode("utf-8-sig"),
                            file_name=f"尾盘{model}模型_{stamp:%Y%m%d_%H%M}.csv", mime="text/csv",
                            key=f"dl_{model}", use_container_width=True)
-        st.caption("排序规则：达标项多优先；同分优先缺失更少、未达标项更少。缺失项不会被算为符合。推算量比会注明，不等同券商量比。")
+        st.caption("同一轮固定候选池内排名可随指标改变，不会静默更换名单；缺失不算符合。推算量比不同于券商量比。")
         unknown_items = []
         for q in candidates:
             for n, c in q['模型'][model]['检查'].items():
@@ -243,4 +336,4 @@ if report["errors"]:
         for msg in report["errors"]:
             st.caption("• " + msg)
 st.divider()
-st.caption("研究版 · 免费AKShare数据可能延迟、封禁或缺字段；并非实时交易授权数据。A为网络公开流传的参考规则而非本人官方确认方法；B是未经回测的实验模型。不提供自动下单。")
+st.caption("研究版 · 免费AKShare数据可能延迟、限流或缺字段。固定候选池只保存在当前Streamlit浏览器会话，重开页面/云端休眠后可能重置；如首次在15:00运行，不会伪称14:45锁定。非正式实时授权行情，无自动下单。")
