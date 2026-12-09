@@ -11,18 +11,18 @@ from data_provider import (now_cn, spot_snapshot, daily_hist, minute_hist,
                            industry_mapping, snapshot_metadata, supplement_candidate,
                            tencent_candidate_quotes, merge_tencent_candidate, resolve_session_time)
 
-st.set_page_config(page_title="尾盘选股 V3.0 · 双模型", page_icon="📈", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="超哥超级尾盘选股方案（10万变1000万）", page_icon="📈", layout="wide", initial_sidebar_state="collapsed")
 st.markdown("""
 <style>
-.block-container {padding-top:1.05rem;padding-bottom:3rem;max-width:1120px}
-h1 {font-size:1.8rem !important} h2 {font-size:1.2rem !important}
+.block-container {padding-top:2.6rem;padding-bottom:3rem;max-width:1120px}
+h1 {font-size:1.7rem !important;line-height:1.5 !important;white-space:normal !important;overflow:visible !important;overflow-wrap:anywhere !important;padding-top:.15rem !important} h2 {font-size:1.2rem !important}
 [data-testid="stMetric"] {border:1px solid rgba(120,120,120,.22);border-radius:12px;padding:10px}
 [data-testid="stButton"] button {border-radius:11px;min-height:45px}
-@media(max-width:640px){.block-container{padding:.9rem .7rem 3rem}h1{font-size:1.52rem !important}}
+@media(max-width:640px){.block-container{padding:2.3rem .7rem 3rem}h1{font-size:1.32rem !important;line-height:1.55 !important}}
 </style>
 """, unsafe_allow_html=True)
 
-st.title("📈 尾盘选股 V3.0 · 双模型")
+st.title("📈 超哥超级尾盘选股方案（10万变1000万）")
 st.caption("手机版 1.7 · 稳定候选池与两阶段补数 · A/B独立评分 · 相同数据来源 · 不接证券账户、不自动交易")
 
 mode_label = st.radio("筛选模式", ["双模型对比", "A｜杨永兴公开规则参考版", "B｜V3.0优化版"],
