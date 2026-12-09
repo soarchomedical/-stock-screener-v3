@@ -7,6 +7,7 @@ import streamlit as st
 
 from screener import (RULES, MODEL_LABELS, normalize_spot, discovery_pool,
                       rerank_enriched, lock_candidate_list, score_changes, analyze, rank, export_table)
+from auto_panel import render_auto_panel
 from data_provider import (now_cn, spot_snapshot, daily_hist, minute_hist,
                            industry_mapping, snapshot_metadata, supplement_candidate,
                            tencent_candidate_quotes, merge_tencent_candidate, resolve_session_time)
@@ -23,7 +24,7 @@ h1 {font-size:1.7rem !important;line-height:1.5 !important;white-space:normal !i
 """, unsafe_allow_html=True)
 
 st.title("📈 超哥超级尾盘选股方案（10万变1000万）")
-st.caption("手机版 1.7 · 稳定候选池与两阶段补数 · A/B独立评分 · 相同数据来源 · 不接证券账户、不自动交易")
+st.caption("手机版 1.8 · 自动查看后台报告 / 手动复核备用 · A/B独立评分 · 相同数据来源 · 不接证券账户、不自动交易")
 
 mode_label = st.radio("筛选模式", ["双模型对比", "A｜杨永兴公开规则参考版", "B｜V3.0优化版"],
                       horizontal=True, label_visibility="collapsed")
@@ -60,11 +61,14 @@ now = now_cn()
 session = (time(9,30) <= now.time() <= time(11,30) or time(13) <= now.time() <= time(15))
 market = "可能处于交易时段（节假日另核实）" if now.weekday() < 5 and session else "非连续交易时段或休市"
 st.caption(f"北京时间：{now:%Y-%m-%d %H:%M:%S} · {market}")
-st.warning("V1.7先扩展宽筛池、补行情再排序；当日候选池在当前浏览器会话固定。免费接口可能延迟或缺字段，研究结果不自动下单。")
+st.warning("V1.8自动模式：后台计划14:30—14:53分阶段生成报告；定时任务可能延迟，最终决策必须检查行情实际时间。不自动下单。")
+render_auto_panel()
+st.divider()
+st.caption("以下为手动扫描备用功能，自动报告出错时可自行复核。")
 
 left, right = st.columns([3, 1])
 with left:
-    start = st.button("🔎 一键开始尾盘选股", type="primary", use_container_width=True)
+    start = st.button("🔎 手动复核（备用）", type="primary", use_container_width=True)
 with right:
     if st.button("清空", use_container_width=True):
         st.session_state.pop("report", None)
