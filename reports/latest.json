@@ -1,0 +1,19 @@
+{
+  "version": "1.8",
+  "day": "2026-12-09",
+  "phase": "超时/收盘复盘",
+  "run_at": "2026-12-09T22:33:04+08:00",
+  "quote_at": null,
+  "quote_verified": false,
+  "source": "—",
+  "state": "outside_window",
+  "lock_codes": [],
+  "preliminary": [],
+  "full_scores": [],
+  "final_watch": [],
+  "errors": [
+    "当前不在A股尾盘执行窗口；没有生成伪实时买入信号。"
+  ],
+  "actionable": false,
+  "notice": "研究观察名单，绝非自动买入指令。所有时间为北京时间。"
+}
