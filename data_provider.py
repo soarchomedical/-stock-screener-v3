@@ -446,12 +446,18 @@ def industry_mapping(limit: int = 0, report: Callable[[str], None] | None = None
     current = now_cn()
     # Sector snapshots have no reliable exchange timestamp. Do not merge them
     # with a previous trading day or a historical snapshot.
-    if asof.date() != current.date() or abs((current - asof).total_seconds()) > 1200:
-        return {}, ["行情与行业报价不在同一交易日或相差超过20分钟，拒绝跨时段评分"]
+    if asof.date() != current.date() or abs((current - asof).total_seconds()) > 120:
+        return {}, ["行情与行业报价不在同一交易日或相差超过2分钟，拒绝跨时段评分"]
     if current.weekday() >= 5 or current.time() < time(9, 25) or current.time() > time(15, 10):
         return {}, ["当前不在交易日时段，行业指数无法与本轮报价可靠同步"]
 
     start = _time.monotonic()
+    from pathlib import Path
+    import os
+    from report_store import read, atomic_write
+    cache_path = Path(os.environ.get('TAIL_CACHE_DIR','/tmp/chaoge-v20-cache')) / current.date().isoformat() / 'industry_membership.json'
+    cached = read(cache_path)
+    memberships = cached.get('memberships', {}) if cached.get('day') == current.date().isoformat() else {}
     result: dict[str, tuple[str,float]] = {}
     ak = _ak()
     # Try Eastmoney only when its IP has not been rate-limited.
@@ -460,6 +466,10 @@ def industry_mapping(limit: int = 0, report: Callable[[str], None] | None = None
             allboards = _resolve(ak, "stock_board_industry_name_em")()
             board_rows = _sector_rows(allboards, sina=False)
             board_pcts = {name: pct for name, _label, pct in board_rows}
+            for code in targets:
+                known = memberships.get(code, {})
+                if known.get('provider')=='em' and known.get('name') in board_pcts:
+                    result[code] = (known['name'], board_pcts[known['name']])
             lookup = getattr(ak, "stock_individual_info_em", None)
             cons = getattr(ak, "stock_board_industry_cons_em", None)
             if not board_pcts:
@@ -469,7 +479,7 @@ def industry_mapping(limit: int = 0, report: Callable[[str], None] | None = None
             else:
                 # Only inspect candidate stocks, not arbitrary top-gainer boards.
                 by_name: dict[str, set[str]] = {}
-                for code in sorted(targets):
+                for code in sorted(targets - set(result)):
                     if _time.monotonic() - start > max_seconds * .55:
                         errors.append("东财逐股行业核验达到时间上限，切换新浪补齐")
                         break
@@ -494,6 +504,7 @@ def industry_mapping(limit: int = 0, report: Callable[[str], None] | None = None
                             by_name[name] = _industry_code_set(members)
                         if code in by_name[name]:
                             result[code] = (name, board_pcts[name])
+                            memberships[code] = {"provider":"em","name":name}
                             if report:
                                 report(f"东财行业核实：{code} {name}")
                     except Exception as exc:
@@ -516,6 +527,12 @@ def industry_mapping(limit: int = 0, report: Callable[[str], None] | None = None
             if not board_rows:
                 errors.append("新浪行业列表缺少名称、label或涨跌幅字段")
             else:
+                by_label = {label:(name,pct) for name,label,pct in board_rows}
+                for code in list(missing):
+                    known = memberships.get(code,{})
+                    if known.get('provider')=='sina' and known.get('label') in by_label:
+                        name,pct = by_label[known['label']]
+                        result[code] = (f"{name}（新浪行业）",pct); missing.discard(code)
                 checked=0
                 for name, label, pct in board_rows:
                     if not missing or _time.monotonic()-start > max_seconds:
@@ -525,6 +542,7 @@ def industry_mapping(limit: int = 0, report: Callable[[str], None] | None = None
                         checked += 1
                         for code in (missing & members):
                             result[code] = (f"{name}（新浪行业）", pct)
+                            memberships[code] = {"provider":"sina","label":label}
                             if report:
                                 report(f"新浪行业核实：{code} {name}")
                         missing -= members
@@ -537,6 +555,9 @@ def industry_mapping(limit: int = 0, report: Callable[[str], None] | None = None
             errors.append(f"新浪行业来源不可用：{type(exc).__name__}: {str(exc)[:80]}")
     if not result:
         errors.append("本轮没有确认任何候选股的所属行业和行业涨幅，板块共振不计分")
+    try:
+        atomic_write({'day': current.date().isoformat(), 'memberships': memberships}, cache_path)
+    except (OSError,ValueError): pass
     return result, errors
 
 
@@ -645,7 +666,7 @@ def merge_tencent_candidate(row: pd.Series, other: dict | None,
         return row, ['来源报价时间尚未核实，不跨源合并腾讯指标']
     ref = reference if reference.tzinfo else reference.replace(tzinfo=TZ)
     secs = abs((qt-ref).total_seconds())
-    if qt.date()!=ref.date() or secs>600:
+    if qt.date()!=ref.date() or secs>120:
         return row, ['腾讯与主来源行情日期/时间不一致，未合并（避免时间错配）']
     px = pd.to_numeric(row.get('最新价'), errors='coerce')
     if not pd.notna(px) or px<=0 or abs(other['最新价']/px-1) > .012:
@@ -660,3 +681,41 @@ def merge_tencent_candidate(row: pd.Series, other: dict | None,
                 row['流通市值亿'] = float(value) / 1e8
             notes.append(f'{key}：腾讯补数（{qt:%m-%d %H:%M:%S}），双来源价差<=1.2%')
     return row,notes
+
+
+def candidate_quote_verified(row, other, reference):
+    """Per-stock timestamp, or independently timestamped matching price; never batch inference alone."""
+    single, ok = _parse_quote_times(pd.Series([row.get("时间戳")]))
+    if ok and single and single.date()==reference.date() and abs((single-reference).total_seconds())<=90:
+        return True
+    if not other: return False
+    qt=other.get("报价时间")
+    px=pd.to_numeric(row.get("最新价"),errors="coerce")
+    ref=pd.to_numeric(other.get("最新价"),errors="coerce")
+    return bool(isinstance(qt,datetime) and qt.date()==reference.date() and
+                abs((qt-reference).total_seconds())<=90 and pd.notna(px) and pd.notna(ref) and
+                px>0 and abs(ref/px-1)<=.003)
+
+# Cache only completed historical bars. Never cache today's minute/quote/sector return as live.
+_daily_hist_uncached = daily_hist
+def daily_hist(symbol: str) -> pd.DataFrame:
+    import os, json
+    from pathlib import Path
+    from report_store import atomic_write, read
+    root=Path(os.environ.get('TAIL_CACHE_DIR','/tmp/chaoge-v20-cache'))
+    code=str(symbol)
+    if not re.fullmatch(r'\d{6}',code): raise ValueError('invalid stock code')
+    today=now_cn().date()
+    path=root/today.isoformat()/f'{code}.json'
+    hit=read(path)
+    if hit.get('rows') and hit.get('day')==today.isoformat():
+        d=pd.DataFrame(hit['rows']); d.attrs.update(hit.get('attrs',{})); return d
+    d=_daily_hist_uncached(code)
+    if isinstance(d,pd.DataFrame) and '日期' in d and '收盘' in d:
+        dates=pd.to_datetime(d['日期'],errors='coerce')
+        past=d[dates.dt.date < today].copy()
+        if len(past)>=21:
+            past['日期']=pd.to_datetime(past['日期']).dt.strftime('%Y-%m-%d')
+            try: atomic_write({'day':today.isoformat(),'attrs':dict(d.attrs),'rows':json.loads(past.to_json(orient='records'))},path)
+            except (OSError,ValueError,TypeError): pass
+    return d

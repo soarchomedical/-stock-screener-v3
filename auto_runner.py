@@ -19,11 +19,13 @@ from data_provider import (now_cn, spot_snapshot, snapshot_metadata,
                            resolve_session_time, tencent_candidate_quotes,
                            merge_tencent_candidate, supplement_candidate,
                            industry_mapping, daily_hist, minute_hist)
+from report_store import atomic_write, save_attempt
+from research_metrics import observe
 from screener import (normalize_spot, discovery_pool, rerank_enriched,
                       analyze, rank)
 
 ROOT = Path(__file__).resolve().parent
-DEST = ROOT / "reports" / "latest.json"
+DEST = Path(os.environ.get("TAIL_REPORT_DIR", str(ROOT / "reports"))) / "latest.json"
 MAX_DEEP = 15
 WIDE_COUNT = 160
 
@@ -54,7 +56,7 @@ def safefloat(v: Any) -> float | None:
 def previous_report(date: str, path: Path = DEST) -> dict:
     try:
         d = json.loads(path.read_text(encoding="utf8"))
-        return d if d.get("day") == date and d.get("version") == "1.8" else {}
+        return d if d.get("day") == date and d.get("version") in ("1.8", "1.9", "2.0") else {}
     except (FileNotFoundError, ValueError, OSError):
         return {}
 
@@ -66,7 +68,7 @@ def clean_row(it: dict) -> dict:
         models[m] = {
             "passed": k["符合"], "failed": k["未达标"],
             "unknown": k["待核实"], "grade": k["等级"],
-            "risk_veto": bool(k["风控警示"]), "applicable": bool(k["适用"]),
+            "risk_veto": bool(k["风控警示"]), "risk_status": it["风险单项"].status, "applicable": bool(k["适用"]),
             "checks": {n: {"status": c.status, "detail": str(c.actual)}
                        for n, c in k["检查"].items()},
         }
@@ -79,6 +81,7 @@ def clean_row(it: dict) -> dict:
         "free_cap_billion": safefloat(it.get("流通市值亿")),
         "board": it.get("板块", "—"), "board_pct": safefloat(it.get("板块涨幅")),
         "source": it.get("行情来源", "未知"), "models": models,
+        "research": it.get("观察指标", {}), "risk_status": it["风险单项"].status, "quote_verified": bool(it.get("逐股时间核实", False)),
     }
 
 
@@ -87,25 +90,26 @@ def qualify(it: dict) -> bool:
 
     Note: this is a research shortlist, *not* a buy order/recommendation.
     """
-    return any(x["applicable"] and x["unknown"] == 0 and x["passed"] >= 9
-               and not x["risk_veto"] for x in it["models"].values())
+    return it.get("quote_verified") is True and any(x["applicable"] and x["unknown"] == 0 and x["passed"] >= 9
+               and not x["risk_veto"] and x.get("risk_status") == "符合"
+               and all(x.get("checks", {}).get(k, {}).get("status") == "符合"
+                       for k in ("分时均价", "尾盘量价"))
+               for x in it["models"].values())
 
 
 def store(report: dict, path: Path = DEST) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf8")
-    tmp.replace(path)
+    atomic_write(report, path)
 
 
 def base_report(now: datetime) -> dict:
     return {
-        "version": "1.8", "day": now.date().isoformat(),
+        "version": "2.0", "day": now.date().isoformat(),
         "phase": phase_of(now), "run_at": now.isoformat(timespec="seconds"),
         "quote_at": None, "quote_verified": False, "source": "—", "state": "starting",
         "lock_codes": [], "preliminary": [], "full_scores": [],
         "final_watch": [], "errors": [], "actionable": False,
         "notice": "研究观察名单，绝非自动买入指令。所有时间为北京时间。",
+        "deep_partial": False, "deep_planned": 0, "deep_checked": 0,
     }
 
 
@@ -113,7 +117,7 @@ def build_report(now: datetime | None = None, *, prior: dict | None = None) -> d
     now = now or now_cn()
     prior = prior if prior is not None else previous_report(now.date().isoformat())
     out = base_report(now)
-    # Do not override a completed market-day report when manually running outside the market.
+    # Do not treat off-hours runs as current trading research.
     if now.weekday() >= 5 or not (time(14, 25) <= now.time() <= time(15, 0)):
         out["state"] = "outside_window"
         out["errors"].append("当前不在A股尾盘执行窗口；没有生成伪实时买入信号。")
@@ -170,11 +174,25 @@ def build_report(now: datetime | None = None, *, prior: dict | None = None) -> d
             locked = []
         out["lock_codes"] = locked
         out["new_watch"] = [v for v in dynamic if v not in locked] if locked else []
-        if now.time() < time(14, 40):
+        if now.time() < time(14, 33):
             out["state"] = "preliminary"
             return out
 
         selected = locked if locked else dynamic
+        # Preserve the frozen 15-stock universe, but prioritize up to eight
+        # names for the late rapid recheck. Mark it as partial coverage.
+        if now.time() >= time(14, 47) and len(selected) > 8:
+            out["deep_partial"] = True
+            out["deep_planned"] = len(selected)
+            prior_rows = {v.get("code"):v for v in prior.get("full_scores", [])}
+            def priority(code):
+                models = prior_rows.get(code, {}).get("models", {}).values()
+                return max(((int(not m.get("risk_veto", True)), m.get("passed", 0), -m.get("unknown",10))
+                            for m in models if m.get("applicable")), default=(-1,0,-10))
+            selected = sorted(selected, key=priority, reverse=True)[:8]
+        else:
+            out["deep_partial"] = False
+            out["deep_planned"] = len(selected)
         bycode = {str(row["代码"]): row for _, row in universe.iterrows()}
         selected_rows = []
         for code in selected:
@@ -211,14 +229,23 @@ def build_report(now: datetime | None = None, *, prior: dict | None = None) -> d
                 out["errors"].append(f"{code} 分时不可用：{type(exc).__name__}")
             row, _notes = supplement_candidate(row, hist, session, trusted_quote_date=True)
             board, pct = board_map.get(code, (None, None))
-            analyzed.append(analyze(row, hist, mins, board, pct, session))
+            item = analyze(row, hist, mins, board, pct, session)
+            from data_provider import candidate_quote_verified
+            item["逐股时间核实"] = candidate_quote_verified(row, quotes.get(code), session)
+            item["观察指标"] = observe(item.get("minute"), session, item.get("涨跌幅"), pct)
+            analyzed.append(item)
 
         out["full_scores"] = [clean_row(v) for v in analyzed]
+        out["deep_checked"] = len(analyzed)
         sorted_items: list[dict] = []
         for model in ("A", "B"):
             sorted_items.extend(rank(analyzed, model))
         bycode = {str(i["代码"]): i for i in sorted_items}
         ordered = [clean_row(i) for i in bycode.values()]
+        def quality(item):
+            return max(((m["passed"], -m["unknown"]) for m in item["models"].values()
+                        if m["applicable"] and not m["risk_veto"] and m["risk_status"]=="符合"), default=(-1,-10))
+        ordered.sort(key=lambda item: (quality(item), item.get("code","")), reverse=True)
         good = [x for x in ordered if qualify(x)]
         out["final_watch"] = good[:3]
         out["state"] = "ready" if good else "no_complete_qualified"
@@ -227,13 +254,13 @@ def build_report(now: datetime | None = None, *, prior: dict | None = None) -> d
         # If workflow finishes late, it is explicitly not decision-ready.
         finished = now_cn()
         out["finished_at"] = finished.isoformat(timespec="seconds")
-        late = not (time(14, 50) <= finished.time() < time(14, 55))
-        fresh = (finished - session).total_seconds() <= 180
-        out["actionable"] = bool(good and not late and fresh and verified)
+        late = not (time(14, 50) <= finished.time() < time(14, 53))
+        fresh = 0 <= (finished - session).total_seconds() <= 120
+        out["actionable"] = bool(good and not late and fresh and verified and finished.date()==now.date())
         if late:
-            out["errors"].append("本次报告未在14:50—14:55决策窗口内完成，不作为当日及时交易提示。")
+            out["errors"].append("本次报告未在14:50—14:53目标输出窗口内完成，不作为当日及时交易提示。")
         elif not fresh:
-            out["errors"].append("报告产生时数据已超过3分钟，不能作为当前盘口依据。")
+            out["errors"].append("报告产生时数据已超过2分钟或时间异常，不能作为当前盘口依据。")
         return out
     except Exception as exc:
         out["state"] = "error"
@@ -245,11 +272,7 @@ def main() -> int:
     now = now_cn()
     previous = previous_report(now.date().isoformat())
     report = build_report(now, prior=previous)
-    # Do not overwrite a valid close-window report with an after-hours smoke test.
-    if report["state"] == "outside_window" and previous:
-        print("Outside window; preserving today's report.")
-        return 0
-    store(report)
+    save_attempt(report, DEST)
     print(json.dumps({"state": report["state"], "day": report["day"],
                       "phase": report["phase"], "count": len(report["final_watch"]),
                       "errors": len(report["errors"]), "actionable": report["actionable"]},

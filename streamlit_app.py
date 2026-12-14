@@ -10,7 +10,7 @@ from screener import (RULES, MODEL_LABELS, normalize_spot, discovery_pool,
 from auto_panel import render_auto_panel
 from data_provider import (now_cn, spot_snapshot, daily_hist, minute_hist,
                            industry_mapping, snapshot_metadata, supplement_candidate,
-                           tencent_candidate_quotes, merge_tencent_candidate, resolve_session_time)
+                           tencent_candidate_quotes, merge_tencent_candidate, resolve_session_time, candidate_quote_verified)
 
 st.set_page_config(page_title="超哥超级尾盘选股方案（10万变1000万）", page_icon="📈", layout="wide", initial_sidebar_state="collapsed")
 st.markdown("""
@@ -24,7 +24,7 @@ h1 {font-size:1.7rem !important;line-height:1.5 !important;white-space:normal !i
 """, unsafe_allow_html=True)
 
 st.title("📈 超哥超级尾盘选股方案（10万变1000万）")
-st.caption("手机版 1.8 · 自动查看后台报告 / 手动复核备用 · A/B独立评分 · 相同数据来源 · 不接证券账户、不自动交易")
+st.caption("手机版 2.0 · 自动查看后台报告 / 手动复核备用 · A/B独立评分 · 相同数据来源 · 不接证券账户、不自动交易")
 
 mode_label = st.radio("筛选模式", ["双模型对比", "A｜杨永兴公开规则参考版", "B｜V3.0优化版"],
                       horizontal=True, label_visibility="collapsed")
@@ -61,8 +61,19 @@ now = now_cn()
 session = (time(9,30) <= now.time() <= time(11,30) or time(13) <= now.time() <= time(15))
 market = "可能处于交易时段（节假日另核实）" if now.weekday() < 5 and session else "非连续交易时段或休市"
 st.caption(f"北京时间：{now:%Y-%m-%d %H:%M:%S} · {market}")
-st.warning("V1.8自动模式：后台计划14:30—14:53分阶段生成报告；定时任务可能延迟，最终决策必须检查行情实际时间。不自动下单。")
+st.warning("V2.0第一阶段：GitHub定时任务 + 网页开启时自动备用扫描；14:53前尽力复核，迟到或过期的行情绝不显示为可交易信号。不自动下单。")
 render_auto_panel()
+with st.expander("次日持仓盈亏计算（仅本会话，不上传持仓）"):
+    a,b,c=st.columns(3)
+    cost=a.number_input("实际买入均价（元）",min_value=0.0,format="%.3f",key="private_cost")
+    qty=b.number_input("持股数量",min_value=0,step=100,key="private_qty")
+    price=c.number_input("参考卖出价（元）",min_value=0.0,format="%.3f",key="private_price")
+    if cost>0 and price>0 and qty>0:
+        st.metric("未扣费用的参考盈亏",f"{(price-cost)*qty:+,.2f} 元",f"{(price/cost-1)*100:+.2f}%")
+    st.caption("不连接证券账户，不自动获取持仓，不构成卖出指令。交易成本和成交需另核对。")
+with st.expander("历史筛选记录"):
+    st.markdown("[GitHub 后台历史报告](https://github.com/soarchomedical/-stock-screener-v3/tree/reports-v18/reports/history)（首次成功发布 V2.0 后生成）。")
+    st.caption("逐次保存候选、评分、风控与失败原因；当前还没有统计真实收益或回测胜率。网页备用记录仅保存在服务器本地，免费云重启可能丢失。")
 st.divider()
 st.caption("以下为手动扫描备用功能，自动报告出错时可自行复核。")
 
@@ -192,7 +203,12 @@ if start:
                         trusted_quote_date=session_verified)
             row["补算说明"] = row.get("补算说明", []) + notes
             board, pct = board_map.get(code, (None, None))
-            items.append(analyze(row, hist, mins, board, pct, scan_asof))
+            item = analyze(row, hist, mins, board, pct, scan_asof)
+            if not session_verified or not candidate_quote_verified(row, quotes.get(code), scan_asof):
+                for model_score in item["模型"].values():
+                    model_score["风控警示"] = True
+                    if model_score["等级"] == "A级候选": model_score["等级"] = "逐股报价待核实"
+            items.append(item)
             progress.progress(40 + round(60*i/max(1,len(sample))))
         previous = st.session_state.get("previous_items")
         changes = []
@@ -222,8 +238,8 @@ if not report:
     st.stop()
 
 stamp = report["time"]
-if (now_cn() - stamp).total_seconds() > 180:
-    st.warning("本次扫描结果已经保存超过3分钟，并没有自动刷新。点击按钮重新查询。")
+if not report["meta"].get("session_verified", False) or not 0 <= (now_cn() - report["quote_asof"]).total_seconds() <= 120:
+    st.warning("本次行情时间未核实或超过2分钟，仅供复盘。点击按钮重新查询。")
 
 st.subheader("本次扫描概况")
 cols = st.columns(3)
@@ -330,7 +346,7 @@ else:
                 if m["待核实"]:
                     st.warning(f"有{m['待核实']}项尚未核实/不适用，目前只是已确认通过{m['符合']}项，不是完整评分。")
                 if m["风控警示"]:
-                    st.error("独立风险过滤未通过：当日振幅过大或高点回撤偏大。")
+                    st.error("独立风险或逐股报价未通过核验：检查振幅、高点回撤及报价时间。")
                 mins = s.get("minute")
                 if isinstance(mins, pd.DataFrame) and not mins.empty and "时间" in mins and "收盘" in mins:
                     st.line_chart(mins[["时间", "收盘"]].dropna().set_index("时间"), height=170)

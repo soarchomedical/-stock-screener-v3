@@ -349,12 +349,12 @@ def _minute_checks(minute: pd.DataFrame | None, quote: float, asof: datetime) ->
             d[k] = math.nan
         d[k] = pd.to_numeric(d[k], errors="coerce")
     cutoff = pd.Timestamp(asof.replace(tzinfo=None))
-    d = d[(d["时间"].dt.date == asof.date()) & (d["时间"] <= cutoff) & d["收盘"].notna()].sort_values("时间")
+    d = d[(d["时间"].dt.date == asof.date()) & (d["时间"] <= cutoff) & d["收盘"].notna()].sort_values("时间").drop_duplicates("时间", keep="last")
     if d.empty:
         return Check("待核实", "分钟线日期不同，或超出快照时间"), unknown, None
     session = (time(9, 30) <= asof.time() <= time(11, 30) or time(13) <= asof.time() <= time(15))
-    if session and d["时间"].max() < cutoff - timedelta(minutes=5):
-        late = Check("待核实", "分钟数据落后快照超过5分钟")
+    if session and d["时间"].max() < cutoff - timedelta(minutes=2):
+        late = Check("待核实", "分钟数据落后快照超过2分钟")
         return late, late, d
     good = d[(d["成交量"] > 0) & (d["成交额"] > 0)]
     if len(good) < 8 or not valid(quote):
@@ -384,7 +384,7 @@ def _minute_checks(minute: pd.DataFrame | None, quote: float, asof: datetime) ->
 
 def _risk(row: pd.Series) -> Check:
     px, high, amp = (number(row.get(k)) for k in ("最新价", "最高", "振幅"))
-    if not all(valid(x) for x in (px, high, amp)) or high <= 0:
+    if not all(valid(x) for x in (px, high, amp)) or not (0 < px <= high and amp >= 0):
         return Check("待核实", "无有效振幅或当日最高价")
     pb = (1 - px / high) * 100
     return Check("符合" if amp <= 8 and pb <= 2 else "未达标", f"振幅 {amp:.2f}% / 高点回撤 {pb:.2f}%")
@@ -425,7 +425,9 @@ def analyze(row: pd.Series, hist: pd.DataFrame | None, minute: pd.DataFrame | No
         else:
             grade = "D级排除"
         # Separate safety veto: do not silently convert an otherwise decent score into a buy signal.
-        warning = (risk.status == "未达标")
+        warning = (risk.status != "符合")
+        if warning and grade == "A级候选":
+            grade = "风控排除" if risk.status == "未达标" else "风控待核实"
         applicable = model == "B" or str(row["代码"]).startswith(("00", "001", "60"))
         if not applicable:
             grade = "模型不适用（非主板）"
@@ -446,8 +448,7 @@ def rank(items: list[dict[str, Any]], model: str) -> list[dict[str, Any]]:
         raise ValueError("排序必须选择A或B")
     def k(s):
         v = s["模型"][model]
-        return (v["符合"], -v["待核实"], -v["未达标"],
-                -int(v["风控警示"]), number(s["量比"]) if valid(s["量比"]) else 0)
+        return (-int(v["风控警示"]), v["符合"], -v["待核实"], -v["未达标"], number(s["量比"]) if valid(s["量比"]) else 0)
     applicable = [s for s in items if s["模型"][model]["适用"]]
     return sorted(applicable, key=k, reverse=True)
 
